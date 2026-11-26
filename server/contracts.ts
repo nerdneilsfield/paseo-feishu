@@ -1,4 +1,5 @@
 import type { PaseoAgentTimelineHandle, PaseoAgentTimelineEvent, PaseoAgentTimelineSubscription } from "@getpaseo/client";
+import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 
 export interface BindingScope {
@@ -234,7 +235,33 @@ export interface WorkspaceSummary {
   directory: string | null;
 }
 
-/** 只有 kind==="tool" 且恰有一个 allow 与一个 deny 动作时 mappable 才为 true。 */
+export interface PermissionAction {
+  id: string;
+  label: string;
+  behavior: "allow" | "deny";
+  variant?: "primary" | "secondary" | "danger";
+  intent?: "implement" | "implement_resume" | "dismiss";
+  /** 无原生 actions（如 Claude/Codex 工具审批）时由插件补全的合成动作。 */
+  synthetic?: boolean;
+}
+
+export interface QuestionOption {
+  label: string;
+  description?: string;
+  preview?: string;
+}
+
+export interface QuestionItem {
+  question: string;
+  header: string;
+  options: QuestionOption[];
+  multiSelect: boolean;
+  allowOther: boolean;
+  allowEmpty: boolean;
+  placeholder?: string;
+  dismissLabel?: string;
+}
+
 export interface PendingPermission {
   requestId: string;
   agentId: string;
@@ -242,6 +269,14 @@ export interface PendingPermission {
   title: string;
   /** 已安全截断的摘要，不含环境变量或完整命令输出。 */
   summary: string;
+  /** 仅 kind==="plan" 时安全提取并截断后的计划正文。 */
+  planText?: string;
+  /** 非 question 请求的可选按钮动作列表。 */
+  actions?: PermissionAction[];
+  /** kind==="question" 时按白名单解析的标准化问题列表。 */
+  questions?: QuestionItem[];
+  /** kind==="question" 时回传 updatedInput 所需的原始 input 浅拷贝（绝不展示到卡片或日志）。 */
+  rawInput?: Record<string, unknown>;
   mappable: boolean;
 }
 
@@ -311,7 +346,7 @@ export interface PaseoPort {
   respondToPermission(
     agentId: string,
     requestId: string,
-    decision: PermissionDecision,
+    response: AgentPermissionResponse,
   ): Promise<{ ok: true } | { ok: false; reason: "not_pending" | "not_connected" | "failed" }>;
   close(): Promise<void>;
 }

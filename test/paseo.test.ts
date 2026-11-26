@@ -91,56 +91,130 @@ beforeEach(() => {
 });
 
 describe("toPendingPermission", () => {
-  it("tool + allow/deny 各一 → mappable", () => {
-    const p = toPendingPermission("a1", fakePermissionRequest());
-    expect(p.mappable).toBe(true);
+  it("tool 有 2 个 / 无 / 3+ 个 actions 均可映射，并在缺 actions 时补默认允许/拒绝", () => {
+    const two = toPendingPermission("a1", fakePermissionRequest());
+    expect(two.mappable).toBe(true);
+    expect(two.actions?.map((a) => ({ id: a.id, behavior: a.behavior }))).toEqual([
+      { id: "a-allow", behavior: "allow" },
+      { id: "a-deny", behavior: "deny" },
+    ]);
+
+    const synthetic = toPendingPermission("a1", fakePermissionRequest({ actions: undefined }));
+    expect(synthetic.mappable).toBe(true);
+    expect(synthetic.actions).toHaveLength(2);
+    expect(synthetic.actions?.every((a) => a.synthetic === true)).toBe(true);
+
+    const three = toPendingPermission(
+      "a1",
+      fakePermissionRequest({
+        actions: [
+          { id: "once", label: "Allow once", behavior: "allow" },
+          { id: "always", label: "Allow always", behavior: "allow" },
+          { id: "reject", label: "Deny", behavior: "deny" },
+        ],
+      }),
+    );
+    expect(three.mappable).toBe(true);
+    expect(three.actions?.map((a) => a.id)).toEqual(["once", "always", "reject"]);
+
+    // 重复 action id 属于非法协议负载，降级为不可映射
+    const duplicate = toPendingPermission(
+      "a1",
+      fakePermissionRequest({
+        actions: [
+          { id: "dup", label: "A", behavior: "allow" },
+          { id: "dup", label: "B", behavior: "deny" },
+        ],
+      }),
+    );
+    expect(duplicate.mappable).toBe(false);
   });
 
-  it("plan/question/mode/other 一律 mappable=false", () => {
-    for (const kind of ["plan", "question", "mode", "other"] as const) {
-      const p = toPendingPermission("a1", fakePermissionRequest({ kind }));
-      expect(p.mappable).toBe(false);
-    }
+  it("plan 从 metadata.planText 或 input.plan 安全提取并截断到 3000 字符，支持多动作", () => {
+    const fromMeta = toPendingPermission(
+      "a1",
+      fakePermissionRequest({
+        kind: "plan",
+        metadata: { planText: "M".repeat(3500), secretEnv: "SHOULD_NOT_LEAK" },
+        input: { plan: "fallback-plan", TOKEN: "SECRET" },
+        actions: [
+          { id: "implement", label: "Implement", behavior: "allow" },
+          { id: "implement_resume", label: "Implement & resume", behavior: "allow" },
+          { id: "reject", label: "Reject", behavior: "deny" },
+        ],
+      }),
+    );
+    expect(fromMeta.mappable).toBe(true);
+    expect(fromMeta.planText).toBeDefined();
+    expect(fromMeta.planText!.length).toBeLessThanOrEqual(3000);
+    expect(fromMeta.planText).toContain("摘录已截断");
+    expect(fromMeta.planText).not.toContain("SHOULD_NOT_LEAK");
+    expect(fromMeta.actions?.map((a) => a.id)).toEqual(["implement", "implement_resume", "reject"]);
+
+    const fromInput = toPendingPermission(
+      "a1",
+      fakePermissionRequest({
+        kind: "plan",
+        actions: undefined,
+        input: { plan: "1. Edit file" },
+      }),
+    );
+    expect(fromInput.mappable).toBe(true);
+    expect(fromInput.planText).toBe("1. Edit file");
+    expect(fromInput.actions?.every((a) => a.synthetic === true)).toBe(true);
   });
 
-  it("缺 actions / 只有一个 / 两个都是 allow → mappable=false", () => {
-    expect(
-      toPendingPermission("a1", fakePermissionRequest({ actions: undefined })).mappable,
-    ).toBe(false);
-    expect(
-      toPendingPermission(
-        "a1",
-        fakePermissionRequest({
-          actions: [{ id: "x", label: "A", behavior: "allow" }],
-        }),
-      ).mappable,
-    ).toBe(false);
-    expect(
-      toPendingPermission(
-        "a1",
-        fakePermissionRequest({
-          actions: [
-            { id: "x1", label: "A1", behavior: "allow" },
-            { id: "x2", label: "A2", behavior: "allow" },
+  it("mode 支持显式或默认动作；question 按白名单解析 input.questions；other 仅在有 actions 时可映射", () => {
+    const mode = toPendingPermission(
+      "a1",
+      fakePermissionRequest({
+        kind: "mode",
+        actions: [
+          { id: "code", label: "Switch to Code", behavior: "allow" },
+          { id: "reject", label: "Stay", behavior: "deny" },
+        ],
+      }),
+    );
+    expect(mode.mappable).toBe(true);
+    expect(mode.actions).toHaveLength(2);
+
+    const questionOk = toPendingPermission(
+      "a1",
+      fakePermissionRequest({
+        kind: "question",
+        actions: undefined,
+        input: {
+          questions: [
+            {
+              question: "Deploy target?",
+              header: "Target",
+              options: [{ label: "Staging" }, { label: "Prod" }],
+              multiSelect: false,
+            },
           ],
-        }),
-      ).mappable,
+          secretField: "keep-out-of-summary",
+        },
+      }),
+    );
+    expect(questionOk.mappable).toBe(true);
+    expect(questionOk.questions).toHaveLength(1);
+    expect(questionOk.summary).not.toContain("keep-out-of-summary");
+
+    const questionBad = toPendingPermission(
+      "a1",
+      fakePermissionRequest({ kind: "question", actions: undefined, input: { bad: true } }),
+    );
+    expect(questionBad.mappable).toBe(false);
+
+    expect(
+      toPendingPermission("a1", fakePermissionRequest({ kind: "other", actions: undefined })).mappable,
     ).toBe(false);
     expect(
-      toPendingPermission(
-        "a1",
-        fakePermissionRequest({
-          actions: [
-            { id: "x1", label: "A1", behavior: "allow" },
-            { id: "x2", label: "A2", behavior: "deny" },
-            { id: "x3", label: "A3", behavior: "allow" },
-          ],
-        }),
-      ).mappable,
-    ).toBe(false);
+      toPendingPermission("a1", fakePermissionRequest({ kind: "other" })).mappable,
+    ).toBe(true);
   });
 
-  it("summary 截断到 300 字符且只用 title/description", () => {
+  it("summary 截断到 300 字符且 tool/mode/other 绝不把 input/detail 放入 summary", () => {
     const long = "x".repeat(500);
     const p = toPendingPermission(
       "a1",
@@ -249,7 +323,7 @@ describe("createPaseoPort", () => {
         return { agent: fakeSnapshot({ id: "p1" }), project: null };
       });
       p.respondToPermission.mockRejectedValue(new Error("rpc fail secret-paseo-pw"));
-      await expect(port.respondToPermission("p1", "req-1", "allow")).resolves.toEqual({
+      await expect(port.respondToPermission("p1", "req-1", { behavior: "allow" })).resolves.toEqual({
         ok: false,
         reason: "failed",
       });
@@ -264,46 +338,69 @@ describe("createPaseoPort", () => {
     }
   });
 
-  it("respondToPermission：不在 pending 返回 not_pending，用对应 behavior 的 actionId", async () => {
+  it("respondToPermission：不在 pending 返回 not_pending，透传完整 AgentPermissionResponse（含 selectedActionId 与 updatedInput）", async () => {
     const { client } = setupClient();
-    const port = createPaseoPort({ paseoUrl: "ws://x" });
+    const port = createPaseoPort({ paseoUrl: "ws://x" }, { permissionConfirmDelaysMs: [0, 1, 1] });
     const h = refHandle(client, "a1");
-    // 前两次 refresh 是提交前核对；第三次是提交后的确认，请求已离开 pending。
     let refreshes = 0;
     h.refresh.mockImplementation(async () => {
       refreshes += 1;
       h.pendingPermissions = refreshes < 3 ? [fakePermissionRequest()] : [];
       return { agent: fakeSnapshot(), project: null };
     });
-    expect(await port.respondToPermission("a1", "nope", "allow")).toEqual({
+    expect(await port.respondToPermission("a1", "nope", { behavior: "allow" })).toEqual({
       ok: false,
       reason: "not_pending",
     });
     expect(h.respondToPermission).not.toHaveBeenCalled();
 
-    expect(await port.respondToPermission("a1", "req-1", "deny")).toEqual({ ok: true });
+    const response = { behavior: "deny" as const, selectedActionId: "a-deny", message: "Denied by user" };
+    expect(await port.respondToPermission("a1", "req-1", response)).toEqual({ ok: true });
     expect(h.respondToPermission).toHaveBeenCalledWith({
       requestId: "req-1",
-      response: { behavior: "deny", selectedActionId: "a-deny" },
+      response,
+    });
+
+    refreshes = 0;
+    const answerResp = {
+      behavior: "allow" as const,
+      updatedInput: { answers: { Target: "Staging" } },
+    };
+    expect(await port.respondToPermission("a1", "req-1", answerResp)).toEqual({ ok: true });
+    expect(h.respondToPermission).toHaveBeenLastCalledWith({
+      requestId: "req-1",
+      response: answerResp,
     });
   });
 
-  it("respond 返回后请求仍在 pending 则记为 failed，不能当成已批准", async () => {
+  it("异步 provider 首次 refresh 仍在 pending 时通过短退避重试确认成功；始终未离开才报 failed", async () => {
     const { client } = setupClient();
-    const port = createPaseoPort({ paseoUrl: "ws://x" });
+    const port = createPaseoPort({ paseoUrl: "ws://x" }, { permissionConfirmDelaysMs: [0, 1, 1, 1] });
     const h = refHandle(client, "a1");
     const req = fakePermissionRequest();
-    // SDK 的 respondToPermission 只把消息写进 socket 就返回；daemon 拒绝时不会抛。
-    // 权威结果是随后 refresh 到的 pendingPermissions。
+    let call = 0;
+    // 第 1 次（提交前）在 pending；第 2、3 次（提交后头两次）仍在 pending；第 4 次才离开 pending
+    h.refresh.mockImplementation(async () => {
+      call += 1;
+      h.pendingPermissions = call <= 3 ? [req] : [];
+      return { agent: fakeSnapshot(), project: null };
+    });
+    await expect(port.respondToPermission("a1", "req-1", { behavior: "allow" })).resolves.toEqual({
+      ok: true,
+    });
+    expect(h.refresh).toHaveBeenCalledTimes(4);
+
+    // 若全部重试后仍在 pending，才判 failed
     h.refresh.mockImplementation(async () => {
       h.pendingPermissions = [req];
       return { agent: fakeSnapshot(), project: null };
     });
-    expect(await port.respondToPermission("a1", "req-1", "allow")).toEqual({
+    h.refresh.mockClear();
+    expect(await port.respondToPermission("a1", "req-1", { behavior: "allow" })).toEqual({
       ok: false,
       reason: "failed",
     });
-    expect(h.refresh.mock.calls.length).toBeGreaterThan(1);
+    expect(h.refresh).toHaveBeenCalledTimes(5);
   });
 
 

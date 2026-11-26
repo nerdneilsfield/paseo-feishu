@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import type {
   AgentSummary,
   TimelinePage,
@@ -116,12 +117,12 @@ class FakePaseo implements PaseoPort {
   async respondToPermission(
     agentId: string,
     requestId: string,
-    decision: PermissionDecision,
+    response: AgentPermissionResponse,
   ): Promise<{ ok: true } | { ok: false; reason: "not_pending" | "not_connected" | "failed" }> {
     const pending = this.pendings.get(agentId)?.find(p => p.requestId === requestId);
     if (!pending) return { ok: false, reason: "not_pending" };
     if (!pending.mappable) return { ok: false, reason: "failed" };
-    this.responds.push({ agentId, requestId, decision });
+    this.responds.push({ agentId, requestId, decision: response.behavior });
     if (this.respondGate) await this.respondGate;
     return this.respondResult;
   }

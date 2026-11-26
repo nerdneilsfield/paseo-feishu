@@ -1,9 +1,11 @@
 import * as os from "node:os";
 import { createPaseoClient } from "@getpaseo/client";
 import type { PaseoAgent, PaseoClient } from "@getpaseo/client";
-import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
+import type { AgentPermissionRequest, AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
+import { excerpt } from "./history.js";
 import { idHint, logError, logInfo } from "./log.js";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { parseQuestionFormQuestions } from "./permissions.js";
 import type {
   ActiveTurnBehavior,
   AgentSummary,
@@ -13,13 +15,17 @@ import type {
   WorkspaceSummary,
   ConnectablePaseoPort,
   PendingPermission,
-  PermissionDecision,
+  PermissionAction,
   PluginConfig,
   SendResult,
 } from "./contracts.js";
 
 /** 权限摘要上限：只给操作人看个大概，不带完整命令与输出。 */
 const PERMISSION_SUMMARY_LIMIT = 300;
+/** 计划审阅正文上限：安全截断，过长回 Paseo 查看。 */
+const PLAN_TEXT_LIMIT = 3000;
+/** 异步 provider 应答后的短退避确认间隔（约 2.8 秒总窗口）。 */
+const DEFAULT_PERMISSION_CONFIRM_DELAYS_MS = [0, 150, 350, 800, 1500] as const;
 const AGENTS_PAGE_LIMIT = 200;
 /** 分页上限：游标不自进时，无限循环会把等待中的飞书 handler 一起拖住。 */
 const AGENTS_PAGE_MAX = 20;
@@ -50,18 +56,48 @@ function toAgentSummary(agent: PaseoAgent): AgentSummary {
   };
 }
 
-function toolActions(request: AgentPermissionRequest): { allow: string; deny: string } | null {
-  const actions = request.actions;
-  if (request.kind !== "tool" || actions?.length !== 2) return null;
-  const allow = actions.find(a => a.behavior === "allow")?.id;
-  const deny = actions.find(a => a.behavior === "deny")?.id;
-  return allow && deny && allow !== deny ? { allow, deny } : null;
+function defaultActionsForKind(kind: "tool" | "plan" | "mode"): PermissionAction[] {
+  const allowLabel =
+    kind === "plan" ? "开始实施" : kind === "mode" ? "允许切换" : "允许本次";
+  return [
+    { id: "accept", label: allowLabel, behavior: "allow", variant: "primary", synthetic: true },
+    { id: "reject", label: "拒绝", behavior: "deny", variant: "secondary", intent: "dismiss", synthetic: true },
+  ];
+}
+
+function normalizeActions(raw: AgentPermissionRequest["actions"]): PermissionAction[] | "empty" | "invalid" {
+  if (!raw || raw.length === 0) return "empty";
+  const seenIds = new Set<string>();
+  const out: PermissionAction[] = [];
+  for (const item of raw) {
+    if (
+      !item ||
+      typeof item.id !== "string" ||
+      item.id.trim().length === 0 ||
+      typeof item.label !== "string" ||
+      item.label.trim().length === 0 ||
+      (item.behavior !== "allow" && item.behavior !== "deny") ||
+      seenIds.has(item.id)
+    ) {
+      return "invalid";
+    }
+    seenIds.add(item.id);
+    out.push({
+      id: item.id,
+      label: item.label,
+      behavior: item.behavior,
+      ...(item.variant ? { variant: item.variant } : {}),
+      ...(item.intent ? { intent: item.intent } : {}),
+    });
+  }
+  return out;
 }
 
 /**
- * 把 Paseo 权限请求映射成飞书侧的待审批项。
- * summary 只取 title/description 并截断；绝不碰 input/detail/metadata，
- * 那些字段可能携带环境变量、密钥或完整命令输出。
+ * 把 Paseo 权限请求映射成飞书侧的待处理项。
+ * summary 只取 title/description 并截断；
+ * 只对 plan 额外读取受白名单约束的 planText，对 question 读取标准 questions，
+ * tool/mode/other 绝不读取 input/detail/metadata，防止泄露环境变量或命令输出。
  */
 export function toPendingPermission(
   agentId: string,
@@ -81,13 +117,58 @@ export function toPendingPermission(
     request.name ||
     request.kind;
   const summary = rawSummary.slice(0, PERMISSION_SUMMARY_LIMIT);
-  return {
+  const base: Omit<PendingPermission, "mappable"> = {
     requestId: request.id,
     agentId,
     kind,
     title: request.title ?? request.name,
     summary,
-    mappable: toolActions(request) !== null,
+  };
+
+  if (kind === "question") {
+    const questions = parseQuestionFormQuestions(request.input);
+    if (!questions) {
+      return { ...base, mappable: false };
+    }
+    return {
+      ...base,
+      questions,
+      rawInput: { ...(request.input as Record<string, unknown>) },
+      mappable: true,
+    };
+  }
+
+  let planText: string | undefined;
+  if (kind === "plan") {
+    const rawPlan =
+      typeof request.metadata?.planText === "string"
+        ? request.metadata.planText
+        : typeof request.input?.["plan"] === "string"
+          ? request.input["plan"]
+          : undefined;
+    if (rawPlan) planText = excerpt(rawPlan, PLAN_TEXT_LIMIT);
+  }
+
+  const parsedActions = normalizeActions(request.actions);
+  if (parsedActions === "invalid") {
+    return { ...base, ...(planText !== undefined ? { planText } : {}), mappable: false };
+  }
+  if (parsedActions === "empty") {
+    if (kind === "other") {
+      return { ...base, mappable: false };
+    }
+    return {
+      ...base,
+      ...(planText !== undefined ? { planText } : {}),
+      actions: defaultActionsForKind(kind),
+      mappable: true,
+    };
+  }
+  return {
+    ...base,
+    ...(planText !== undefined ? { planText } : {}),
+    actions: parsedActions,
+    mappable: true,
   };
 }
 
@@ -100,7 +181,12 @@ function sendErrorReason(err: unknown): "rejected" | "unknown" {
 
 export function createPaseoPort(
   config: Pick<PluginConfig, "paseoUrl" | "paseoPassword">,
+  options: { permissionConfirmDelaysMs?: readonly number[] } = {},
 ): ConnectablePaseoPort {
+  const confirmDelays =
+    options.permissionConfirmDelaysMs && options.permissionConfirmDelaysMs.length > 0
+      ? options.permissionConfirmDelaysMs
+      : DEFAULT_PERMISSION_CONFIRM_DELAYS_MS;
   const client: PaseoClient = createPaseoClient({
     url: config.paseoUrl,
     ...(config.paseoPassword ? { password: config.paseoPassword } : {}),
@@ -311,7 +397,7 @@ export function createPaseoPort(
     async respondToPermission(
       agentId: string,
       requestId: string,
-      decision: PermissionDecision,
+      response: AgentPermissionResponse,
     ): Promise<{ ok: true } | { ok: false; reason: "not_pending" | "not_connected" | "failed" }> {
       if (!isConnected()) return { ok: false, reason: "not_connected" };
       const handle = client.agents.ref(agentId);
@@ -320,25 +406,26 @@ export function createPaseoPort(
         const result = await handle.refresh();
         if (!result) return { ok: false, reason: "not_pending" };
         pending = handle.pendingPermissions ?? [];
-      } catch {
+      } catch (err) {
+        logError("paseo.permission.respond.failed", err, { agentId: idHint(agentId), requestId }, [config.paseoPassword ?? ""]);
         return { ok: false, reason: "failed" };
       }
       const request = pending.find((r) => r.id === requestId);
       if (!request) return { ok: false, reason: "not_pending" };
-      const actions = toolActions(request);
-      if (!actions) return { ok: false, reason: "failed" };
       try {
-        // SDK 的 respondToPermission 只把消息写进 socket 就返回，daemon 拒绝时不会抛。
-        // 权威结果是随后 refresh 到的 pendingPermissions：请求还在就是没批准。
-        await handle.respondToPermission({
-          requestId,
-          response: { behavior: decision, selectedActionId: actions[decision] },
-        });
-        const after = await handle.refresh();
-        if (!after) return { ok: false, reason: "failed" };
-        const stillPending = (handle.pendingPermissions ?? []).some((r) => r.id === requestId);
-        if (stillPending) return { ok: false, reason: "failed" };
-        return { ok: true };
+        // SDK 的 respondToPermission 只把消息写进 socket 就返回，daemon 拒绝时不会抛；
+        // 对异步 provider（OpenCode / Claude plan），pendingPermissions 清理也可能晚于首次立即刷新，
+        // 因此做短退避多次 refresh 确认离开待处理列表。
+        await handle.respondToPermission({ requestId, response });
+        for (const delayMs of confirmDelays) {
+          if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+          if (!isConnected()) return { ok: false, reason: "failed" };
+          const after = await handle.refresh();
+          if (!after) return { ok: false, reason: "failed" };
+          const stillPending = (handle.pendingPermissions ?? []).some((r) => r.id === requestId);
+          if (!stillPending) return { ok: true };
+        }
+        return { ok: false, reason: "failed" };
       } catch (err) {
         logError("paseo.permission.respond.failed", err, { agentId: idHint(agentId), requestId }, [config.paseoPassword ?? ""]);
         return { ok: false, reason: "failed" };

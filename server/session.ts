@@ -1021,7 +1021,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         try {
           let res: { ok: true } | { ok: false; reason: string };
           try {
-            res = await paseo.respondToPermission(targetAgent, requestId, decision);
+            res = await paseo.respondToPermission(
+              targetAgent,
+              requestId,
+              decision === "allow" ? { behavior: "allow" } : { behavior: "deny", message: "Denied by user" },
+            );
           } catch (err) {
             logErr("respondToPermission", err);
             await safeSendText(targetChat, "审批提交时发生错误，未重复提交，请到 Paseo 核对。");
