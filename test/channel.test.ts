@@ -74,6 +74,7 @@ function makeSession(over: Partial<SessionController> = {}): SessionController {
       isTurnActive: () => false,
       hasPendingPermissions: () => false,
       resolvePendingPermission() {},
+      clearActive() {},
       waiting() {},
       close() {},
     },

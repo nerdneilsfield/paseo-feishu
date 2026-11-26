@@ -1,3 +1,4 @@
+import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
 import type { BindingScope, CardBuilders, FeishuPort, LiveFinish, LiveReplies, PaseoPort, ReplyView, TimelineEvent, TimelinePage, TimelineSubscription } from "./contracts.js";
 import { excerpt } from "./history.js";
 
@@ -20,6 +21,11 @@ export function createLiveReplies(deps: {
   isCurrent(scope: BindingScope): boolean;
   invalidateHistory(): void;
   onTurnStarted?: (scope: BindingScope) => void;
+  onSnapshotPendingPermissions?: (
+    scope: BindingScope,
+    agentTitle: string,
+    pending: readonly AgentPermissionRequest[],
+  ) => void;
   now?: () => number;
 }): LiveReplies {
   const { paseo, feishu, cards } = deps;
@@ -194,7 +200,8 @@ export function createLiveReplies(deps: {
       epoch = page.epoch;
       // 无条件更新待处理请求集合：即使回合已空闲（如 Codex plan approval / async question），
       // 只要仍有未处理请求，队列和消息发送就必须判忙。
-      snapshotPendingIds = new Set((page.agent?.pendingPermissions ?? []).map((p) => p.id));
+      const pendingList = page.agent?.pendingPermissions ?? [];
+      snapshotPendingIds = new Set(pendingList.map((p) => p.id));
       const activeId = page.agent?.activeTurn?.turnId;
       const id = activeId ?? turn?.id ?? null;
       if (id && (!turn || turn.id !== id)) {
@@ -226,6 +233,13 @@ export function createLiveReplies(deps: {
       // A valid reconciliation releases submissions even if newer events need another frame.
       ready = true;
       settle(true);
+      if (pendingList.length > 0) {
+        deps.onSnapshotPendingPermissions?.(
+          s,
+          page.agent?.title ?? s.agentId.slice(0, 8),
+          pendingList,
+        );
+      }
     } catch (err) {
       if (err instanceof ReadTimeout) {
         // 读超时只释放读取槽：订阅本身没坏，下一拍应当能重新读。
@@ -399,6 +413,16 @@ export function createLiveReplies(deps: {
     },
     resolvePendingPermission(requestId: string) {
       snapshotPendingIds.delete(requestId);
+    },
+    clearActive(s) {
+      if (!scope || scope.generation !== s.generation || scope.agentId !== s.agentId) return;
+      ++version;
+      cancelTimer();
+      activeRead = 0;
+      dirty = false;
+      turn = null;
+      snapshotPendingIds.clear();
+      settle(false);
     },
     waiting(s, question) {
       if (!scope || !deps.isCurrent(s) || !turn || turn.sealed) return;

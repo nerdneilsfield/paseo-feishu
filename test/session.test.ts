@@ -85,10 +85,14 @@ class FakePaseo implements PaseoPort {
   }
   timelineCalls: TimelineReadOptions[] = [];
   timelineBehavior: (options: TimelineReadOptions) => Promise<TimelinePage> = async () => timelinePage([]);
-  /** 订阅建立后的第一次读取返回什么。用它把观测带进「正在跑」的状态。 */
+  /** 订阅建立后的第一次读取返回什么。用它把观测带进「正在跑」或带 pending 的状态。 */
   initialPage: TimelinePage | null = null;
-  async readTimeline(_agentId: string, options: TimelineReadOptions): Promise<TimelinePage> {
-    if (this.observationRead) { this.observationRead = false; return this.initialPage ?? timelinePage([]); }
+  initialPages = new Map<string, TimelinePage>();
+  async readTimeline(agentId: string, options: TimelineReadOptions): Promise<TimelinePage> {
+    if (this.observationRead) {
+      this.observationRead = false;
+      return this.initialPages.get(agentId) ?? this.initialPage ?? timelinePage([]);
+    }
     this.timelineCalls.push(options);
     return this.timelineBehavior(options);
   }
@@ -1423,6 +1427,171 @@ describe("session: permissions, questions, busy gating & archive (A07)", () => {
     const st = await createFileStore(fx.storePath).load();
     expect(st.queue["a1"]).toBeUndefined();
     expect(st.binding?.agentId).toBe("a1");
+  });
+
+  it("agent.archived clears liveReplies active turn and pending state so subsequent messages hit archived error instead of queueing", async () => {
+    const fx = await setup([agent({ id: "a1" })]);
+    fx.paseo.initialPage = timelinePage(
+      [{ provider: "codex", turnId: "t-arch", timestamp: "now", seqStart: 1, seqEnd: 1, sourceSeqRanges: [], collapsed: [], item: { type: "assistant_message", text: "跑着" } } as TimelinePage["entries"][number]],
+      {
+        agent: {
+          title: "ArchAgent",
+          status: "running",
+          activeTurn: { turnId: "t-arch" },
+          pendingPermissions: [{ id: "req-arch", kind: "tool", provider: "codex", name: "exec" }],
+        } as unknown as TimelinePage["agent"],
+      },
+    );
+    const picker = await currentPicker(fx);
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
+    await vi.waitFor(() => expect(fx.session.liveReplies.isTurnActive(fx.session.currentScope())).toBe(true));
+    expect(fx.session.liveReplies.hasPendingPermissions(fx.session.currentScope())).toBe(true);
+
+    await fx.session.onAgentArchived(fx.session.currentScope()!, "ArchAgent");
+    expect(fx.session.liveReplies.isTurnActive(fx.session.currentScope())).toBe(false);
+    expect(fx.session.liveReplies.hasPendingPermissions(fx.session.currentScope())).toBe(false);
+
+    // 归档后用户继续在 queue 模式下发消息：不能再排队，必须命中 Paseo archived 报错
+    fx.paseo.sendQueue.push({ ok: false, reason: "archived" });
+    await fx.session.handleText(text({ messageId: "m-after-arch", text: "还发得出去吗" }));
+    expect(fx.paseo.sends).toHaveLength(1);
+    expect(fx.feishu.texts.at(-1)?.text).toContain("已归档");
+    const st = await createFileStore(fx.storePath).load();
+    expect(st.queue["a1"]).toBeUndefined();
+  });
+
+  it("backfills interactive card on bind, switch-back, and failed switch without duplicating within same generation (#8)", async () => {
+    const rawTool = {
+      id: "req-snap-1",
+      provider: "codex",
+      kind: "tool",
+      name: "exec",
+      title: "Run tests",
+      description: "npm test",
+      actions: [
+        { id: "allow", label: "允许本次", behavior: "allow" },
+        { id: "deny", label: "拒绝", behavior: "deny" },
+      ],
+    };
+    const snapWithPending = timelinePage([], {
+      agent: { title: "CodexA", status: "idle", pendingPermissions: [rawTool] } as unknown as TimelinePage["agent"],
+    });
+
+    // 8a: 初次绑定到已带 pendingPermissions 的会话时，立即从快照补发可点卡片并可批准
+    const fx = await setup([agent({ id: "a1", title: "CodexA" }), agent({ id: "a2", title: "CodexB" })]);
+    fx.paseo.pendings.set("a1", [perm]); // fake respondToPermission 按 requestId=req-1/req-snap-1 查 pendings
+    fx.paseo.pendings.set("a1", [
+      { ...perm, requestId: "req-snap-1" },
+    ]);
+    fx.paseo.initialPages.set("a1", snapWithPending);
+    const picker = await currentPicker(fx);
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
+    await vi.waitFor(() =>
+      expect(fx.feishu.cards.some((c) => (c.card as { kind?: string }).kind === "permission")).toBe(true),
+    );
+    const cardIdx = fx.feishu.cards.findIndex((c) => (c.card as { kind?: string }).kind === "permission");
+    const cardMsgId1 = `picker-${cardIdx + 1}`;
+    const card1 = fx.feishu.cards[cardIdx]!.card as Record<string, unknown>;
+
+    // 8c: 切去 nonexistent 会话失败（恢复 a1 但 generation 自增）-> 旧卡过期并补发新卡，且同一 generation 不重复发卡
+    const cardsBeforeFail = fx.feishu.cards.length;
+    await fx.session.handleText(text({ messageId: "m-sess-fail", text: "/sessions" }));
+    const stBeforeFail = await createFileStore(fx.storePath).load();
+    await fx.session.handleCardAction({
+      messageId: stBeforeFail.binding!.pickerMessageId!,
+      chatId: CHAT,
+      action: { action: "select_agent", agentId: "missing", pickerRevision: stBeforeFail.binding!.pickerRevision },
+    });
+    await vi.waitFor(() => expect(fx.feishu.texts.at(-1)?.text).toContain("未切换"));
+    await vi.waitFor(() =>
+      expect(
+        fx.feishu.cards.slice(cardsBeforeFail).some((c) => (c.card as { kind?: string }).kind === "permission"),
+      ).toBe(true),
+    );
+    // 旧代卡片必须被置过期且不能再点
+    await vi.waitFor(() =>
+      expect(fx.feishu.updates.some((u) => u.messageId === cardMsgId1 && (u.card as { outcome?: string }).outcome === "expired")).toBe(true),
+    );
+    const oldRes = await fx.session.handleCardAction({
+      messageId: cardMsgId1,
+      chatId: CHAT,
+      action: { action: "permission_action", t: permActionToken(card1, "allow") },
+    });
+    expect(oldRes.toast.content).toContain("过期");
+
+    // 同一 generation 内再收到快照/timeline 刷新不得重复补发第二张卡
+    const permCardCountAfterFail = fx.feishu.cards.filter((c) => (c.card as { kind?: string }).kind === "permission").length;
+    fx.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "ping" } });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(fx.feishu.cards.filter((c) => (c.card as { kind?: string }).kind === "permission").length).toBe(
+      permCardCountAfterFail,
+    );
+
+    // 8b: 切到 a2（旧卡过期）再切回 a1（notified 里已有 perm:req-snap-1），必须补发新可点卡片且能批准
+    await fx.session.handleText(text({ messageId: "m-sess-a2", text: "/sessions" }));
+    const stA2 = await createFileStore(fx.storePath).load();
+    await fx.session.handleCardAction(
+      await selectAction(fx, { messageId: stA2.binding!.pickerMessageId!, revision: stA2.binding!.pickerRevision }, "a2"),
+    );
+    await vi.waitFor(() => expect(fx.session.currentScope()?.agentId).toBe("a2"));
+
+    const cardsBeforeBack = fx.feishu.cards.length;
+    await fx.session.handleText(text({ messageId: "m-sess-back", text: "/sessions" }));
+    const stBack = await createFileStore(fx.storePath).load();
+    await fx.session.handleCardAction(
+      await selectAction(fx, { messageId: stBack.binding!.pickerMessageId!, revision: stBack.binding!.pickerRevision }, "a1"),
+    );
+    await vi.waitFor(() => expect(fx.session.currentScope()?.agentId).toBe("a1"));
+    await vi.waitFor(() =>
+      expect(
+        fx.feishu.cards.slice(cardsBeforeBack).some((c) => (c.card as { kind?: string }).kind === "permission"),
+      ).toBe(true),
+    );
+    const backIdx = fx.feishu.cards.length - 1;
+    const backMsgId = `picker-${backIdx + 1}`;
+    const backCard = fx.feishu.cards[backIdx]!.card as Record<string, unknown>;
+    const backClick = await fx.session.handleCardAction({
+      messageId: backMsgId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: permActionToken(backCard, "allow") },
+    });
+    expect(backClick.toast.type).toBe("loading");
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
+  });
+
+  it("sends fallback notice card or text alert when tool/plan/mode permission card send fails (#12)", async () => {
+    const fx = await boundAgent("a1");
+    const sendCardSpy = vi.spyOn(fx.feishu, "sendCard");
+
+    // 1. tool 卡发送失败一次 -> 退回发送 notice 卡并保持阻塞，待 Paseo 侧解决后放行
+    sendCardSpy.mockRejectedValueOnce(new Error("tool card send failed"));
+    const cardsBefore = fx.feishu.cards.length;
+    await fx.session.onPermissionRequested(fx.session.currentScope()!, "Codex", perm);
+    await vi.waitFor(() => expect(fx.feishu.cards.length).toBe(cardsBefore + 1));
+    expect((fx.feishu.cards.at(-1)?.card as { kind?: string }).kind).toBe("notice");
+
+    await fx.session.onPermissionResolved(fx.session.currentScope()!, "Codex", perm.requestId, { behavior: "allow" });
+    await vi.waitFor(async () => {
+      const st = await createFileStore(fx.storePath).load();
+      expect(st.decidedPermissions[perm.requestId]?.decision).toBe("resolved_elsewhere");
+    });
+
+    // 2. plan 卡与降级 notice 卡都发送失败 -> 退回纯文本兜底通知，绝不能悄无声息
+    const planPerm: PendingPermission = {
+      requestId: "req-plan-send-fail",
+      agentId: "a1",
+      kind: "plan",
+      title: "ExitPlanMode",
+      summary: "Review plan steps",
+      actions: [{ id: "allow", label: "Implement", behavior: "allow" }],
+      mappable: true,
+    };
+    sendCardSpy.mockRejectedValueOnce(new Error("plan card down")).mockRejectedValueOnce(new Error("notice card down"));
+    const textsBefore = fx.feishu.texts.length;
+    await fx.session.onPermissionRequested(fx.session.currentScope()!, "Planner", planPerm);
+    await vi.waitFor(() => expect(fx.feishu.texts.length).toBe(textsBefore + 1));
+    expect(fx.feishu.texts.at(-1)?.text).toContain("Planner");
+    expect(fx.feishu.texts.at(-1)?.text).toContain("Paseo");
   });
 });
 

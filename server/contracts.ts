@@ -38,6 +38,8 @@ export interface LiveReplies {
   hasPendingPermissions(scope: BindingScope | null): boolean;
   /** 本地已受理/外部已处理某个请求时，从快照待处理缓存移除，避免阻塞后续出队。 */
   resolvePendingPermission(requestId: string): void;
+  /** 会话归档等场景下清除未封口轮次与待处理快照状态，并作废在途读取。 */
+  clearActive(scope: BindingScope): void;
   waiting(scope: BindingScope, question: boolean): void;
   close(): void;
 }

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
+import type { AgentPermissionRequest, AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import { RECORD_LIMIT } from "./contracts.js";
 import type {
   AgentSummary,
@@ -25,6 +25,7 @@ import type { ActiveTurnBehavior, PendingShellCommand, QueuedMessage, SendBehavi
 import { describeRisk } from "./shell.js";
 import { createLiveReplies } from "./live-replies.js";
 import { HistoryReadError, readHistory, type HistoryPosition } from "./history.js";
+import { toPendingPermission } from "./paseo.js";
 import { logError, logInfo } from "./log.js";
 import {
   buildActionResponse,
@@ -106,6 +107,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   const openRequests = new Map<string, OpenRequest>();
   const activeTokens = new Map<string, TokenBinding>();
   const retiredTokens = new Map<string, string>();
+  const backfilledRequests = new Set<string>();
   let closed = false;
   let generation = ++scopeGeneration;
   const navigationCards = new Map<string, { generation: number; chatId: string }>();
@@ -141,6 +143,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     isCurrent: isCurrentScope,
     invalidateHistory: () => { history = null; },
     onTurnStarted: (s) => cancelIdleFlush(s.agentId),
+    onSnapshotPendingPermissions: (scope, agentTitle, pendingList) => {
+      for (const raw of pendingList) {
+        void deliverPermissionRequest(scope, agentTitle, toPendingPermission(scope.agentId, raw), {
+          backfill: true,
+        }).catch((err: unknown) => logErr("snapshot permission backfill", err));
+      }
+    },
     now,
   });
 
@@ -1362,13 +1371,47 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return cards.permission({ permission, agentTitle, actions: pairs });
   }
 
-  async function onPermissionRequested(
+  async function deliverPermissionRequest(
     scope: BindingScope,
     agentTitle: string,
     permission: PendingPermission,
+    options: { backfill: boolean },
   ): Promise<void> {
     if (closed || !isCurrentScope(scope)) return;
-    if (state.decidedPermissions[permission.requestId] || openRequests.has(permission.requestId)) return;
+    if (state.decidedPermissions[permission.requestId]) return;
+    const existing = openRequests.get(permission.requestId);
+    if (
+      existing &&
+      existing.generation === scope.generation &&
+      (existing.status === "open" || existing.status === "in_flight")
+    ) {
+      return;
+    }
+    if (
+      existing &&
+      existing.generation !== scope.generation &&
+      (existing.status === "open" || existing.status === "in_flight")
+    ) {
+      existing.status = "expired";
+      revokeRequestTokens(existing, "卡片已过期");
+      finalizeRequestCard(
+        existing,
+        cards.permissionResolved({
+          agentTitle: existing.agentTitle,
+          outcome: "expired",
+          detail: "卡片已过期",
+        }),
+      );
+    }
+    const backfillKey = `${scope.generation}:${permission.requestId}`;
+    if (options.backfill) {
+      if (backfilledRequests.has(backfillKey)) return;
+      backfilledRequests.add(backfillKey);
+      if (backfilledRequests.size > RECORD_LIMIT) {
+        const oldest = backfilledRequests.values().next();
+        if (!oldest.done) backfilledRequests.delete(oldest.value);
+      }
+    }
     cancelIdleFlush(permission.agentId);
 
     const req: OpenRequest = {
@@ -1388,18 +1431,39 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     };
     openRequests.set(permission.requestId, req);
 
-    const notified = await markNotified(`perm:${permission.requestId}`);
-    if (!notified || closed || !isCurrentScope(scope) || req.status !== "open" || state.decidedPermissions[permission.requestId]) {
-      openRequests.delete(permission.requestId);
-      return;
+    if (!options.backfill) {
+      const notified = await markNotified(`perm:${permission.requestId}`);
+      if (
+        !notified ||
+        closed ||
+        !isCurrentScope(scope) ||
+        req.status !== "open" ||
+        state.decidedPermissions[permission.requestId]
+      ) {
+        if (openRequests.get(permission.requestId) === req) openRequests.delete(permission.requestId);
+        return;
+      }
+      backfilledRequests.add(backfillKey);
+    } else if (!state.notified.some((n) => n.key === `perm:${permission.requestId}`)) {
+      state.notified.push({ key: `perm:${permission.requestId}`, at: now() });
+      trimInMemory();
+      await enqueueSave().catch((err) => logErr("save backfill notified", err));
+      if (
+        closed ||
+        !isCurrentScope(scope) ||
+        req.status !== "open" ||
+        state.decidedPermissions[permission.requestId]
+      ) {
+        if (openRequests.get(permission.requestId) === req) openRequests.delete(permission.requestId);
+        return;
+      }
     }
 
-    const card = permission.mappable
-      ? buildInteractiveCard(req)
-      : cards.notice({
-          title: permission.kind === "question" ? "Paseo · 需要回答" : "Paseo · 需要操作",
-          text: `**${agentTitle}**\n\n${permission.summary}\n\n请回 Paseo ${permission.kind === "question" ? "回答" : "处理"}。`,
-        });
+    const noticeCard = cards.notice({
+      title: permission.kind === "question" ? "Paseo · 需要回答" : "Paseo · 需要操作",
+      text: `**${agentTitle}**\n\n${permission.summary}\n\n请回 Paseo ${permission.kind === "question" ? "回答" : "处理"}。`,
+    });
+    const card = permission.mappable ? buildInteractiveCard(req) : noticeCard;
 
     req.sendStarted = true;
     runBackground(
@@ -1409,38 +1473,44 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           messageId = await feishu.sendCard(scope.chatId, card);
         } catch (err) {
           logErr("permission card send", err);
-          if (permission.mappable && permission.kind === "question" && req.status === "open" && !closed && isCurrentScope(scope)) {
+          if (permission.mappable && req.status === "open" && !closed && isCurrentScope(scope)) {
             revokeRequestTokens(req, "卡片已过期");
             try {
-              messageId = await feishu.sendCard(
-                scope.chatId,
-                cards.notice({
-                  title: "Paseo · 需要回答",
-                  text: `**${agentTitle}**\n\n${permission.summary}\n\n请回 Paseo 回答。`,
-                }),
-              );
+              messageId = await feishu.sendCard(scope.chatId, noticeCard);
             } catch (fallbackErr) {
-              logErr("question notice fallback send", fallbackErr);
+              logErr("permission notice fallback send", fallbackErr);
             }
           }
         }
         if (messageId === null) {
           req.sendStarted = false;
-          if (req.status !== "open") openRequests.delete(req.requestId);
+          if (req.status === "open" && !closed && isCurrentScope(scope)) {
+            const actionWord = permission.kind === "question" ? "回答" : "处理";
+            const kindWord = permission.kind === "question" ? "提问" : "审批/操作";
+            await safeSendText(
+              scope.chatId,
+              `${agentTitle} 有待处理的${kindWord}（${permission.summary}），卡片发送失败，请回 Paseo ${actionWord}。`,
+            );
+          }
+          if (req.status !== "open" && openRequests.get(req.requestId) === req) {
+            openRequests.delete(req.requestId);
+          }
           return;
         }
         req.messageId = messageId;
         if (req.deferredFinalCard) {
           const finalCard = req.deferredFinalCard;
           req.deferredFinalCard = null;
-          if (req.status !== "open") openRequests.delete(req.requestId);
+          if (req.status !== "open" && openRequests.get(req.requestId) === req) {
+            openRequests.delete(req.requestId);
+          }
           await feishu.updateCard(messageId, finalCard);
           return;
         }
         if (closed || !isCurrentScope(scope)) {
           req.status = "expired";
           revokeRequestTokens(req, "卡片已过期");
-          openRequests.delete(req.requestId);
+          if (openRequests.get(req.requestId) === req) openRequests.delete(req.requestId);
           await feishu.updateCard(
             messageId,
             cards.permissionResolved({ agentTitle, outcome: "expired", detail: "会话已切换" }),
@@ -1449,6 +1519,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       })(),
       "permission_requested",
     );
+  }
+
+  async function onPermissionRequested(
+    scope: BindingScope,
+    agentTitle: string,
+    permission: PendingPermission,
+  ): Promise<void> {
+    await deliverPermissionRequest(scope, agentTitle, permission, { backfill: false });
   }
 
   async function onPermissionResolved(
@@ -1480,6 +1558,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   async function onAgentArchived(scope: BindingScope, agentTitle: string): Promise<void> {
     if (closed || !isCurrentScope(scope)) return;
     cancelIdleFlush(scope.agentId);
+    liveReplies.clearActive(scope);
     expireAgentRequests(scope.agentId, "会话已归档");
     const dropped = [...(state.queue[scope.agentId] ?? [])];
     if (dropped.length > 0) {
@@ -1780,6 +1859,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     activeTokens.clear();
     retiredTokens.clear();
     observedResolutions.clear();
+    backfilledRequests.clear();
     await saveChain;
     await Promise.allSettled([...pending]);
     await saveChain;

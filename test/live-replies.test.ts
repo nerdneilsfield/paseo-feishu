@@ -250,6 +250,82 @@ describe("live replies lifecycle", () => {
     expect(t.live.hasPendingPermissions(t.scope)).toBe(false);
     t.live.close();
   });
+
+  it("clearActive resets active turn and snapshotPendingIds and discards late pre-archive snapshots", async () => {
+    const t = setup(
+      page("运行中", {
+        agent: {
+          title: "Codex",
+          status: "running",
+          activeTurn: { turnId: "t-arch" },
+          pendingPermissions: [{ id: "req-arch", kind: "tool" }],
+        } as unknown as TimelinePage["agent"],
+      }),
+    );
+    t.established.resolve();
+    await flush();
+    expect(t.live.isTurnActive(t.scope)).toBe(true);
+    expect(t.live.hasPendingPermissions(t.scope)).toBe(true);
+
+    // 挂起一次在途刷新，随后执行 clearActive 模拟 agent.archived
+    const lateGate = deferred<TimelinePage>();
+    t.read.mockReturnValueOnce(lateGate.promise);
+    t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "delta" } });
+    await vi.advanceTimersByTimeAsync(1000);
+
+    t.live.clearActive(t.scope);
+    expect(t.live.isTurnActive(t.scope)).toBe(false);
+    expect(t.live.hasPendingPermissions(t.scope)).toBe(false);
+
+    lateGate.resolve(
+      page("迟到快照", {
+        agent: {
+          title: "Codex",
+          status: "running",
+          activeTurn: { turnId: "t-arch" },
+          pendingPermissions: [{ id: "req-arch", kind: "tool" }],
+        } as unknown as TimelinePage["agent"],
+      }),
+    );
+    await flush();
+    expect(t.live.isTurnActive(t.scope)).toBe(false);
+    expect(t.live.hasPendingPermissions(t.scope)).toBe(false);
+    t.live.close();
+  });
+
+  it("invokes onSnapshotPendingPermissions when snapshot contains pendingPermissions", async () => {
+    const onSnapshotPendingPermissions = vi.fn();
+    let listener!: (e: TimelineEvent) => void;
+    const established = deferred<void>();
+    const sub = Object.assign(vi.fn(), { ready: established.promise, subscriptionId: "s", release: async () => {} });
+    const rawPending = { id: "req-snap", provider: "codex", kind: "tool", name: "exec", title: "Run" };
+    const snapPage = page("", {
+      agent: { title: "Codex", status: "idle", pendingPermissions: [rawPending] } as unknown as TimelinePage["agent"],
+    });
+    const paseo = {
+      isReady: () => true,
+      readTimeline: vi.fn(async () => snapPage),
+      subscribeTimeline: vi.fn((_id: string, cb: typeof listener) => {
+        listener = cb;
+        return sub;
+      }),
+    };
+    const feishu = { sendCard: vi.fn(async () => "c"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
+    const live = createLiveReplies({
+      paseo: paseo as unknown as PaseoPort,
+      feishu,
+      cards: createCardBuilders(),
+      isCurrent: () => true,
+      invalidateHistory() {},
+      onSnapshotPendingPermissions,
+    });
+    const scope: BindingScope = { generation: 9, agentId: "a", chatId: "c" };
+    live.bind(scope);
+    established.resolve();
+    await flush();
+    expect(onSnapshotPendingPermissions).toHaveBeenCalledWith(scope, "Codex", [rawPending]);
+    live.close();
+  });
 });
 
 
