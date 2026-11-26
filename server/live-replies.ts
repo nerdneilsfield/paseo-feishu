@@ -19,6 +19,7 @@ export function createLiveReplies(deps: {
   cards: CardBuilders;
   isCurrent(scope: BindingScope): boolean;
   invalidateHistory(): void;
+  onTurnStarted?: (scope: BindingScope) => void;
   now?: () => number;
 }): LiveReplies {
   const { paseo, feishu, cards } = deps;
@@ -199,8 +200,12 @@ export function createLiveReplies(deps: {
       if (id && (!turn || turn.id !== id)) {
         v = ++version;
         turn = newTurn(id);
+        deps.onTurnStarted?.(s);
       }
-      if (!turn && page.agent?.status === "running") turn = newTurn(null);
+      if (!turn && page.agent?.status === "running") {
+        turn = newTurn(null);
+        deps.onTurnStarted?.(s);
+      }
       if (turn && !turn.sealed) {
         const entries = [...page.entries].sort((a, b) => a.seqStart - b.seqStart);
         const publicEntries = entries.filter(e => e.item.type === "assistant_message");
@@ -265,6 +270,7 @@ export function createLiveReplies(deps: {
         if (!(turn?.sealed && !e.turnId) && (!turn || turn.sealed || turn.id !== (e.turnId ?? null))) {
           ++version;
           turn = newTurn(e.turnId ?? null);
+          deps.onTurnStarted?.(s);
         }
       }
       if (e.type === "permission_resolved") {

@@ -296,9 +296,16 @@ export type PermissionDecision = "allow" | "deny";
  */
 export type ActiveTurnBehavior = "steer" | "interrupt";
 
+export interface SendOptions {
+  /** 队列出队前刷新看到仍有待处理审批/提问时放弃发送，避免服务端 clearPendingPermissions。 */
+  abortIfPendingPermissions?: boolean;
+  /** 仅当回合确认空闲且无 activeTurn 时才允许发送，避免抢跑 followUpPrompt。 */
+  requireIdle?: boolean;
+}
+
 export type SendResult =
   | { ok: true }
-  | { ok: false; reason: "not_connected" | "not_found" | "archived" | "rejected" }
+  | { ok: false; reason: "not_connected" | "not_found" | "archived" | "rejected" | "pending_permission" | "busy" }
   /** 请求已发出但结果不确定（超时/断线）。调用方必须标记 unknown 且不得自动重发。 */
   | { ok: false; reason: "unknown" };
 
@@ -349,7 +356,12 @@ export interface PaseoPort {
   /** 返回 null 表示不存在。内部必须先 refresh()。 */
   refreshAgent(agentId: string): Promise<AgentSummary | null>;
   /** behavior 决定 agent 忙时这条消息的处置方式，对应上游的 activeTurnBehavior。 */
-  send(agentId: string, text: string, behavior?: ActiveTurnBehavior): Promise<SendResult>;
+  send(
+    agentId: string,
+    text: string,
+    behavior?: ActiveTurnBehavior,
+    options?: SendOptions,
+  ): Promise<SendResult>;
   respondToPermission(
     agentId: string,
     requestId: string,
@@ -527,6 +539,8 @@ export interface SessionDeps {
   defaultCwd: string;
   /** 后台任务的结果轮询周期，默认 2 秒。测试用它把等待压到毫秒级。 */
   shellPollMs?: number;
+  /** 权限/提问解决后确认未开启 followUpPrompt 再尝试出队的延迟窗口，默认 1500ms。 */
+  idleFlushDelayMs?: number;
   /** 测试注入时钟。 */
   now?: () => number;
 }

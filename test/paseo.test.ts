@@ -330,6 +330,44 @@ describe("createPaseoPort", () => {
     }
   });
 
+  it("send aborts without calling handle.send when abortIfPendingPermissions is set and refresh shows pending permissions", async () => {
+    const { client } = setupClient();
+    const port = createPaseoPort({ paseoUrl: "ws://x" });
+    const h = refHandle(client, "p-guard");
+    h.refresh.mockImplementation(async () => {
+      h.pendingPermissions = [fakePermissionRequest({ id: "req-live" })];
+      return {
+        agent: fakeSnapshot({ id: "p-guard", pendingPermissions: [fakePermissionRequest({ id: "req-live" })] }),
+        project: null,
+      };
+    });
+    const guarded = await port.send("p-guard", "queued steer", "steer", {
+      abortIfPendingPermissions: true,
+    });
+    expect(guarded).toEqual({ ok: false, reason: "pending_permission" });
+    expect(h.send).not.toHaveBeenCalled();
+
+    // 不带 abortIfPendingPermissions（例如显式打断/用户强制 steer）仍照常发送
+    const explicit = await port.send("p-guard", "explicit steer", "steer");
+    expect(explicit).toEqual({ ok: true });
+    expect(h.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("send returns busy without calling handle.send when requireIdle is set and refresh shows running agent", async () => {
+    const { client } = setupClient();
+    const port = createPaseoPort({ paseoUrl: "ws://x" });
+    const h = refHandle(client, "p-busy");
+    h.refresh.mockResolvedValue({
+      agent: fakeSnapshot({ id: "p-busy", status: "running", activeTurn: { turnId: "t-follow" } }),
+      project: null,
+    });
+    const busy = await port.send("p-busy", "queued msg", "steer", {
+      requireIdle: true,
+    });
+    expect(busy).toEqual({ ok: false, reason: "busy" });
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
   it("send 和 respondToPermission 失败通过 logError 输出并脱敏 paseoPassword", async () => {
     const { client } = setupClient();
     const port = createPaseoPort({ paseoUrl: "ws://x", paseoPassword: "secret-paseo-pw" });

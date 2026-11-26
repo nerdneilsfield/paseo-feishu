@@ -12,6 +12,7 @@ import type {
   PendingPermission,
   PermissionAction,
   PersistedState,
+  SendOptions,
   SendResult,
   SessionController,
   SessionDeps,
@@ -41,6 +42,8 @@ let scopeGeneration = 0;
 
 /** 写卡串行链的单次上限：超时后放行下一张卡，不让一次挂起的 API 阻断所有翻页。 */
 const CARD_WRITE_TIMEOUT_MS = 10_000;
+/** 审批/提问解决后确认未开启 followUpPrompt 再自动出队的等待窗口。 */
+const DEFAULT_IDLE_FLUSH_DELAY_MS = 1500;
 
 function short(id: string): string {
   return `…${id.slice(-6)}`;
@@ -53,11 +56,29 @@ function logErr(scope: string, err: unknown, sensitive: readonly string[] = []):
 export async function createSession(deps: SessionDeps): Promise<SessionController> {
   const { ownerOpenId, store: storeDep, paseo, feishu, cards } = deps;
   const now = deps.now ?? Date.now;
+  const idleFlushDelayMs = deps.idleFlushDelayMs ?? DEFAULT_IDLE_FLUSH_DELAY_MS;
 
   let state: PersistedState = await storeDep.load();
   let switching = false;
   // 审批/提问在途集合：同一 requestId 的第二次点击（含相反按钮）在首个结果落定前一律拒绝。
   const inFlightPermissions = new Set<string>();
+  // 每个 agent 的出队互斥锁与重试标记：避免并发 flushQueue 重复发送队首。
+  const flushingAgents = new Set<string>();
+  const flushPendingRecheck = new Set<string>();
+  const idleFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function cancelIdleFlush(agentId?: string): void {
+    if (agentId !== undefined) {
+      const timer = idleFlushTimers.get(agentId);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        idleFlushTimers.delete(agentId);
+      }
+      return;
+    }
+    for (const timer of idleFlushTimers.values()) clearTimeout(timer);
+    idleFlushTimers.clear();
+  }
   interface OpenRequest {
     requestId: string;
     agentId: string;
@@ -107,7 +128,15 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return !closed && !switching && generation === scope.generation && state.binding?.agentId === scope.agentId && state.binding.chatId === scope.chatId;
   }
 
-  const liveReplies = createLiveReplies({ paseo, feishu, cards, isCurrent: isCurrentScope, invalidateHistory: () => { history = null; }, now });
+  const liveReplies = createLiveReplies({
+    paseo,
+    feishu,
+    cards,
+    isCurrent: isCurrentScope,
+    invalidateHistory: () => { history = null; },
+    onTurnStarted: (s) => cancelIdleFlush(s.agentId),
+    now,
+  });
 
   liveReplies.bind(currentScope());
 
@@ -641,29 +670,67 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
    * 让每条排队的消息都能被单独的轮次承接，也避免一次塞爆 agent。
    * 有待处理审批/提问时绝不出队（Paseo daemon 发普通消息会 clearPendingPermissions）。
    */
-  async function flushQueueOnce(agentId: string): Promise<void> {
+  async function flushQueueOnce(agentId: string, options?: { requireIdle?: boolean }): Promise<void> {
     if (closed || !paseo.isReady() || isAgentBlockedByPendingRequest(agentId)) return;
-    const queue = state.queue[agentId];
-    if (!queue || queue.length === 0) return;
-    const next = queue[0]!;
-    const result = await paseo.send(agentId, next.text, next.behavior).catch((err: unknown) => {
-      logErr("queue flush send", err, [next.text]);
-      return { ok: false, reason: "unknown" } as SendResult;
-    });
-    if (!result.ok) {
-      // 发不出去就留在队首，下轮再试；不悄悄丢掉用户的输入。
-      logInfo("session.queue.flush.failed", { agentId: short(agentId), reason: result.reason });
-      await safeSendText(state.binding?.chatId ?? "", `排队消息发送失败（${result.reason}），仍保留在队列中。`).catch(() => undefined);
+    if (flushingAgents.has(agentId)) {
+      flushPendingRecheck.add(agentId);
       return;
     }
-    queue.shift();
-    if (queue.length === 0) delete state.queue[agentId];
+    flushingAgents.add(agentId);
+    let sent = false;
     try {
-      await enqueueSave();
-    } catch (err) {
-      logErr("save queue after flush", err);
+      if (closed || !paseo.isReady() || isAgentBlockedByPendingRequest(agentId)) return;
+      const scope = currentScope();
+      if (options?.requireIdle && (!scope || scope.agentId !== agentId || liveReplies.isTurnActive(scope))) {
+        return;
+      }
+      const queue = state.queue[agentId];
+      if (!queue || queue.length === 0) return;
+      const next = queue[0]!;
+      const sendOpts: SendOptions = {
+        abortIfPendingPermissions: true,
+        ...(options?.requireIdle ? { requireIdle: true } : {}),
+      };
+      const result = await paseo.send(agentId, next.text, next.behavior, sendOpts).catch((err: unknown) => {
+        logErr("queue flush send", err, [next.text]);
+        return { ok: false, reason: "unknown" } as SendResult;
+      });
+      if (!result.ok) {
+        if (result.reason === "pending_permission" || result.reason === "busy") {
+          logInfo("session.queue.flush.deferred", { agentId: short(agentId), reason: result.reason });
+          return;
+        }
+        // 发不出去就留在队首，下轮再试；不悄悄丢掉用户的输入。
+        logInfo("session.queue.flush.failed", { agentId: short(agentId), reason: result.reason });
+        await safeSendText(state.binding?.chatId ?? "", `排队消息发送失败（${result.reason}），仍保留在队列中。`).catch(() => undefined);
+        return;
+      }
+      sent = true;
+      const currentQueue = state.queue[agentId];
+      if (currentQueue && currentQueue[0]?.id === next.id) {
+        currentQueue.shift();
+        if (currentQueue.length === 0) delete state.queue[agentId];
+        try {
+          await enqueueSave();
+        } catch (err) {
+          logErr("save queue after flush", err);
+        }
+        logInfo("session.queue.flushed", { agentId: short(agentId), remaining: currentQueue.length });
+      }
+    } finally {
+      flushingAgents.delete(agentId);
+      const shouldRecheck = flushPendingRecheck.delete(agentId);
+      if (
+        shouldRecheck &&
+        !sent &&
+        !closed &&
+        paseo.isReady() &&
+        !isAgentBlockedByPendingRequest(agentId) &&
+        queuedCount(agentId) > 0
+      ) {
+        runBackground(flushQueueOnce(agentId), "queue_flush_recheck");
+      }
     }
-    logInfo("session.queue.flushed", { agentId: short(agentId), remaining: queue.length });
   }
 
   /** 状态页：只读，不改绑定。daemon + 宿主机 + 会话三层一起看。 */
@@ -915,6 +982,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (switching) return toast("loading", "正在切换，请稍候");
     if (!paseo.isReady()) return toast("error", "Paseo 未连接，消息未发送");
     switching = true;
+    cancelIdleFlush();
     liveReplies.bind(null);
     generation = ++scopeGeneration;
     history = null;
@@ -1097,19 +1165,43 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
   }
 
-  function maybeFlushQueueAfterRequestResolved(agentId: string): void {
+  /**
+   * 审批/提问解决后不立即出队：plan 批准或异步提问提交后 Paseo 会随后触发 followUpPrompt 开新轮，
+   * 立即发消息会在 turn_started 前抢跑。延迟短暂窗口并在发送前复核空闲，若随后确实开了新轮则取消、
+   * 交回该轮结束后的 flushQueue；若确认仍空闲且未再被阻塞，再安全出队。
+   */
+  function scheduleIdleFlushAfterRequestResolved(agentId: string): void {
+    cancelIdleFlush(agentId);
     const scope = currentScope();
     if (
-      !closed &&
-      paseo.isReady() &&
-      scope &&
-      scope.agentId === agentId &&
-      !liveReplies.isTurnActive(scope) &&
-      !isAgentBlockedByPendingRequest(agentId) &&
-      queuedCount(agentId) > 0
+      closed ||
+      !paseo.isReady() ||
+      !scope ||
+      scope.agentId !== agentId ||
+      liveReplies.isTurnActive(scope) ||
+      isAgentBlockedByPendingRequest(agentId) ||
+      queuedCount(agentId) === 0
     ) {
-      runBackground(flushQueueOnce(agentId), "queue_flush");
+      return;
     }
+    const timer = setTimeout(() => {
+      idleFlushTimers.delete(agentId);
+      const latestScope = currentScope();
+      if (
+        closed ||
+        !paseo.isReady() ||
+        !latestScope ||
+        latestScope.agentId !== agentId ||
+        liveReplies.isTurnActive(latestScope) ||
+        isAgentBlockedByPendingRequest(agentId) ||
+        queuedCount(agentId) === 0
+      ) {
+        return;
+      }
+      runBackground(flushQueueOnce(agentId, { requireIdle: true }), "queue_idle_flush");
+    }, idleFlushDelayMs);
+    timer.unref();
+    idleFlushTimers.set(agentId, timer);
   }
 
   function buildInteractiveCard(req: OpenRequest, validationError?: string): FeishuCard {
@@ -1162,6 +1254,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   ): Promise<void> {
     if (closed || !isCurrentScope(scope)) return;
     if (state.decidedPermissions[permission.requestId] || openRequests.has(permission.requestId)) return;
+    cancelIdleFlush(permission.agentId);
 
     const req: OpenRequest = {
       requestId: permission.requestId,
@@ -1259,11 +1352,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         cards.permissionResolved({ agentTitle, outcome: "resolved_elsewhere" }),
       );
     }
-    maybeFlushQueueAfterRequestResolved(scope.agentId);
+    scheduleIdleFlushAfterRequestResolved(scope.agentId);
   }
 
   async function onAgentArchived(scope: BindingScope, agentTitle: string): Promise<void> {
     if (closed || !isCurrentScope(scope)) return;
+    cancelIdleFlush(scope.agentId);
     expireAgentRequests(scope.agentId, "会话已归档");
     const dropped = [...(state.queue[scope.agentId] ?? [])];
     if (dropped.length > 0) {
@@ -1407,7 +1501,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
                 }
               }
               await safeSendText(targetChat, "该请求已处理。");
-              maybeFlushQueueAfterRequestResolved(targetAgent);
+              scheduleIdleFlushAfterRequestResolved(targetAgent);
               return;
             }
             if (req.status === "in_flight") req.status = "open";
@@ -1442,7 +1536,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             }
             if (req.messageId || !req.sendStarted) openRequests.delete(requestId);
           }
-          maybeFlushQueueAfterRequestResolved(targetAgent);
+          scheduleIdleFlushAfterRequestResolved(targetAgent);
         } finally {
           inFlightPermissions.delete(requestId);
         }
@@ -1537,6 +1631,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   async function close(): Promise<void> {
     closed = true;
     stopShellPoller();
+    cancelIdleFlush();
     liveReplies.close();
     generation = ++scopeGeneration;
     history = null;
@@ -1554,6 +1649,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     /** 由 notifications 在轮次结束时调用：把队列里的下一条发出去。 */
     flushQueue(agentId: string) {
       if (!closed && paseo.isReady() && !isAgentBlockedByPendingRequest(agentId)) {
+        cancelIdleFlush(agentId);
         runBackground(flushQueueOnce(agentId), "queue_flush");
       }
     },

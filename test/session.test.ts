@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import type {
   AgentSummary,
+  TimelineEvent,
   TimelinePage,
   TimelineReadOptions,
   CardBuilders,
@@ -15,6 +16,7 @@ import type {
   PaseoPort,
   PendingPermission,
   PermissionDecision,
+  SendOptions,
   SendResult,
   StatusSnapshot,
   WorkspaceSummary,
@@ -68,10 +70,18 @@ class FakePaseo implements PaseoPort {
   observationRead = false;
   subscriptions = 0;
   releases = 0;
-  subscribeTimeline(): ReturnType<PaseoPort["subscribeTimeline"]> {
+  timelineListeners = new Map<string, (e: TimelineEvent) => void>();
+  subscribeTimeline(agentId: string, cb: (e: TimelineEvent) => void): ReturnType<PaseoPort["subscribeTimeline"]> {
     this.observationRead = true;
     this.subscriptions++;
-    return Object.assign(() => { this.releases++; }, { ready: Promise.resolve(), subscriptionId: null, release: async () => {} });
+    this.timelineListeners.set(agentId, cb);
+    return Object.assign(() => {
+      this.releases++;
+      if (this.timelineListeners.get(agentId) === cb) this.timelineListeners.delete(agentId);
+    }, { ready: Promise.resolve(), subscriptionId: null, release: async () => {} });
+  }
+  emitTimeline(agentId: string, event: TimelineEvent["event"]): void {
+    this.timelineListeners.get(agentId)?.({ agentId, event } as TimelineEvent);
   }
   timelineCalls: TimelineReadOptions[] = [];
   timelineBehavior: (options: TimelineReadOptions) => Promise<TimelinePage> = async () => timelinePage([]);
@@ -83,9 +93,9 @@ class FakePaseo implements PaseoPort {
     return this.timelineBehavior(options);
   }
   agents = new Map<string, AgentSummary>();
-  sends: Array<{ agentId: string; text: string; behavior?: string }> = [];
+  sends: Array<{ agentId: string; text: string; behavior?: string; options?: SendOptions }> = [];
   sendQueue: SendResult[] = [];
-  sendBehavior: ((agentId: string, text: string) => Promise<SendResult>) | null = null;
+  sendBehavior: ((agentId: string, text: string, behavior?: string, options?: SendOptions) => Promise<SendResult>) | null = null;
   refreshCalls: string[] = [];
   refreshBehavior: ((id: string) => Promise<AgentSummary | null>) | null = null;
   listCalls = 0;
@@ -109,9 +119,14 @@ class FakePaseo implements PaseoPort {
     if (this.refreshBehavior) return this.refreshBehavior(id);
     return this.agents.get(id) ?? null;
   }
-  async send(agentId: string, text: string, behavior?: string): Promise<SendResult> {
-    this.sends.push({ agentId, text, behavior });
-    if (this.sendBehavior) return this.sendBehavior(agentId, text);
+  async send(
+    agentId: string,
+    text: string,
+    behavior?: string,
+    options?: SendOptions,
+  ): Promise<SendResult> {
+    this.sends.push({ agentId, text, behavior, ...(options ? { options } : {}) });
+    if (this.sendBehavior) return this.sendBehavior(agentId, text, behavior, options);
     return this.sendQueue.shift() ?? { ok: true };
   }
   async respondToPermission(
@@ -199,6 +214,7 @@ async function setup(agents: AgentSummary[] = []): Promise<Fixture> {
     shell: fxShell,
     defaultCwd: "/tmp",
     shellPollMs: 5,
+    idleFlushDelayMs: 60,
   });
   return { session, paseo, feishu, storePath, shell: fxShell };
 }
@@ -215,6 +231,7 @@ async function reopen(fx: Fixture): Promise<SessionController> {
     shell: fx.shell,
     defaultCwd: "/tmp",
     shellPollMs: 5,
+    idleFlushDelayMs: 60,
   });
 }
 
@@ -1137,9 +1154,9 @@ describe("session: permissions, questions, busy gating & archive (A07)", () => {
     // interrupt 模式下仍用 Paseo 原生 activeTurnBehavior: "interrupt"
     await fx.session.handleText(text({ messageId: "m-beh-int", text: "/behavior interrupt" }));
     await fx.session.handleText(text({ messageId: "m-int-now", text: "立即打断" }));
-    expect(fx.paseo.sends).toEqual([{ agentId: "a1", text: "立即打断", behavior: "interrupt" }]);
+    expect(fx.paseo.sends[0]).toMatchObject({ agentId: "a1", text: "立即打断", behavior: "interrupt" });
 
-    // 处理完最后一个待处理请求后，自动推进排队消息（无需等下一轮 turn_ended）
+    // 处理完最后一个待处理请求后，经空闲确认或回合结束后再推进排队消息（不在请求刚解决的瞬间抢跑）
     fx.paseo.sends.length = 0;
     await fx.session.handleCardAction({
       messageId,
@@ -1148,6 +1165,146 @@ describe("session: permissions, questions, busy gating & archive (A07)", () => {
     });
     await vi.waitFor(() => expect(fx.paseo.sends).toHaveLength(1));
     expect(fx.paseo.sends[0]).toMatchObject({ agentId: "a1", text: "审批后执行这一句" });
+  });
+
+  it("flushQueue keeps message at head without sending when Paseo refresh sees a newly arrived pending permission", async () => {
+    const fx = await setup([agent({ id: "a1" })]);
+    fx.paseo.initialPage = activeTurnPage();
+    const picker = await currentPicker(fx);
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
+    await vi.waitFor(() => expect(fx.session.liveReplies.isTurnActive(fx.session.currentScope())).toBe(true));
+
+    await fx.session.handleText(text({ messageId: "q-guard-1", text: "别替我拒审批" }));
+    expect(fx.paseo.sends).toHaveLength(0);
+
+    // 模拟 Paseo 侧在本地事件尚未到达时已刷新出新的 pendingPermissions
+    const textsBefore = fx.feishu.texts.length;
+    fx.paseo.sendBehavior = async (_id, _t, _b, options) => {
+      if (options?.abortIfPendingPermissions) {
+        return { ok: false, reason: "pending_permission" } as SendResult;
+      }
+      return { ok: true };
+    };
+    fx.session.flushQueue("a1");
+    await vi.waitFor(() => expect(fx.paseo.sends).toHaveLength(1));
+    expect(fx.paseo.sends[0]?.options).toMatchObject({ abortIfPendingPermissions: true });
+
+    const st = await createFileStore(fx.storePath).load();
+    expect(st.queue["a1"]?.map((q) => q.text)).toEqual(["别替我拒审批"]);
+    expect(fx.feishu.texts.slice(textsBefore).map((t) => t.text).join("\n")).not.toContain("排队消息发送失败");
+  });
+
+  it("concurrent flushQueue triggers for the same agent send the head message only once", async () => {
+    const fx = await setup([agent({ id: "a1" })]);
+    fx.paseo.initialPage = activeTurnPage();
+    const picker = await currentPicker(fx);
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
+    await vi.waitFor(() => expect(fx.session.liveReplies.isTurnActive(fx.session.currentScope())).toBe(true));
+
+    await fx.session.handleText(text({ messageId: "q-mutex-1", text: "第一条" }));
+    await fx.session.handleText(text({ messageId: "q-mutex-2", text: "第二条" }));
+
+    let releaseFirst!: (r: SendResult) => void;
+    let firstInFlight = true;
+    fx.paseo.sendBehavior = async () => {
+      if (firstInFlight) {
+        firstInFlight = false;
+        return new Promise<SendResult>((r) => void (releaseFirst = r));
+      }
+      return { ok: true };
+    };
+
+    fx.session.flushQueue("a1");
+    await vi.waitFor(() => expect(fx.paseo.sends).toHaveLength(1));
+    // 在途尚未 shift() 时并发触发第二次 flushQueue
+    fx.session.flushQueue("a1");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fx.paseo.sends).toHaveLength(1);
+
+    releaseFirst({ ok: true });
+    await vi.waitFor(async () => {
+      const st = await createFileStore(fx.storePath).load();
+      expect(st.queue["a1"]?.map((q) => q.text)).toEqual(["第二条"]);
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fx.paseo.sends.map((s) => s.text)).toEqual(["第一条"]);
+
+    // 若在途那次因 pending_permission 未发出、且期间又收到一次触发，在途结束后应再检查一次
+    fx.paseo.sends.length = 0;
+    let releaseBlocked!: (r: SendResult) => void;
+    let phase: "blocked" | "clear" = "blocked";
+    fx.paseo.sendBehavior = async () => {
+      if (phase === "blocked") {
+        phase = "clear";
+        return new Promise<SendResult>((r) => void (releaseBlocked = r));
+      }
+      return { ok: true };
+    };
+    fx.session.flushQueue("a1");
+    await vi.waitFor(() => expect(fx.paseo.sends).toHaveLength(1));
+    fx.session.flushQueue("a1");
+    releaseBlocked({ ok: false, reason: "pending_permission" } as SendResult);
+    await vi.waitFor(() => expect(fx.paseo.sends).toHaveLength(2));
+    await vi.waitFor(async () => {
+      const st = await createFileStore(fx.storePath).load();
+      expect(st.queue["a1"]).toBeUndefined();
+    });
+  });
+
+  it("permission/question resolution does not immediately flush queued messages ahead of followUpPrompt", async () => {
+    const fx = await boundAgent("a1");
+    const planReq: PendingPermission = {
+      requestId: "req-plan-follow",
+      agentId: "a1",
+      kind: "plan",
+      title: "ExitPlanMode",
+      summary: "Plan ready",
+      planText: "Step 1",
+      actions: [
+        { id: "implement", label: "Implement", behavior: "allow", variant: "primary" },
+        { id: "reject", label: "Reject", behavior: "deny" },
+      ],
+      mappable: true,
+    };
+    const { card, messageId } = await emitRequest(fx, planReq, "Planner");
+    await fx.session.handleText(text({ messageId: "q-follow-1", text: "计划做完后再做这个" }));
+    expect(fx.paseo.sends).toHaveLength(0);
+
+    await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: permActionToken(card, "implement") },
+    });
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
+    // 刚处理完时 followUpPrompt 还没来得及 turn_started：绝对不能立即出队抢跑
+    await vi.waitFor(() => expect(fx.feishu.updates.length).toBeGreaterThan(1));
+    expect(fx.paseo.sends).toHaveLength(0);
+
+    // followUpPrompt 开启了后续执行轮次：期间不应出队
+    fx.paseo.emitTimeline("a1", { type: "turn_started", provider: "codex", turnId: "turn-follow" });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(fx.paseo.sends).toHaveLength(0);
+
+    // 等 followUpPrompt 轮次结束再 flushQueue，才发出排队消息
+    fx.paseo.emitTimeline("a1", { type: "turn_ended" } as never);
+    fx.session.liveReplies.seal(fx.session.currentScope()!, "turn-follow");
+    fx.session.flushQueue("a1");
+    await vi.waitFor(() => expect(fx.paseo.sends).toHaveLength(1));
+    expect(fx.paseo.sends[0]).toMatchObject({ agentId: "a1", text: "计划做完后再做这个" });
+
+    // 拒绝计划且空闲（无 followUpPrompt）：短确认窗口后确认仍空闲，应当推进队列
+    const planRejectReq: PendingPermission = { ...planReq, requestId: "req-plan-deny" };
+    const r2 = await emitRequest(fx, planRejectReq, "Planner");
+    await fx.session.handleText(text({ messageId: "q-follow-2", text: "拒绝后推进我" }));
+    fx.paseo.sends.length = 0;
+    await fx.session.handleCardAction({
+      messageId: r2.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: permActionToken(r2.card, "reject") },
+    });
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(2));
+    await vi.waitFor(() => expect(fx.paseo.sends).toHaveLength(1));
+    expect(fx.paseo.sends[0]).toMatchObject({ agentId: "a1", text: "拒绝后推进我" });
   });
 
   it("agent.archived expires open request cards, clears & reports all queued messages, and preserves binding", async () => {

@@ -17,6 +17,7 @@ import type {
   PendingPermission,
   PermissionAction,
   PluginConfig,
+  SendOptions,
   SendResult,
 } from "./contracts.js";
 
@@ -371,7 +372,12 @@ export function createPaseoPort(
       return toAgentSummary(result.agent);
     },
 
-    async send(agentId: string, text: string, behavior?: ActiveTurnBehavior): Promise<SendResult> {
+    async send(
+      agentId: string,
+      text: string,
+      behavior?: ActiveTurnBehavior,
+      options?: SendOptions,
+    ): Promise<SendResult> {
       if (!isConnected()) return { ok: false, reason: "not_connected" };
       const handle = client.agents.ref(agentId);
       let snapshot: PaseoAgent;
@@ -384,6 +390,17 @@ export function createPaseoPort(
         return { ok: false, reason: "unknown" };
       }
       if (snapshot.archivedAt != null) return { ok: false, reason: "archived" };
+      const pending = handle.pendingPermissions ?? snapshot.pendingPermissions ?? [];
+      if (options?.abortIfPendingPermissions && pending.length > 0) {
+        return { ok: false, reason: "pending_permission" };
+      }
+      const activeTurn = (snapshot as { activeTurn?: unknown }).activeTurn;
+      if (
+        options?.requireIdle &&
+        (snapshot.status === "running" || snapshot.status === "initializing" || activeTurn != null)
+      ) {
+        return { ok: false, reason: "busy" };
+      }
       try {
         // 只发一次：不确定错误也不重试，避免重复执行。
         await handle.send(text, behavior ? { activeTurnBehavior: behavior } : undefined);
