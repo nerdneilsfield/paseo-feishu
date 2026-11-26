@@ -25,9 +25,10 @@ export function parseQuestionFormQuestions(input: unknown): QuestionItem[] | nul
     if (typeof item !== "object" || item === null) return null;
     const q = item as Record<string, unknown>;
     if (typeof q.question !== "string" || typeof q.header !== "string") return null;
-    if (!Array.isArray(q.options)) return null;
+    if (q.options !== undefined && !Array.isArray(q.options)) return null;
+    const rawOptions = q.options ?? [];
     const options: QuestionOption[] = [];
-    for (const opt of q.options as unknown[]) {
+    for (const opt of rawOptions as unknown[]) {
       if (typeof opt !== "object" || opt === null) return null;
       const o = opt as Record<string, unknown>;
       if (typeof o.label !== "string") return null;

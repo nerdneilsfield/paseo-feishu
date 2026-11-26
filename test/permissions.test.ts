@@ -83,6 +83,59 @@ describe("parseQuestionFormQuestions", () => {
     expect(parsed?.[0]?.options[0]?.label).toBe(longLabel);
   });
 
+  it("parses OpenCode v2 question forms when non-select fields omit options", () => {
+    const parsed = parseQuestionFormQuestions({
+      questions: [
+        { header: "color", question: "color", options: [{ label: "Blue", value: "blue-id" }], multiSelect: false, allowOther: false },
+        { header: "features", question: "features", options: [{ label: "Search", value: "search-id" }], multiSelect: true, allowOther: false },
+        { header: "count", question: "count", options: undefined, multiSelect: false, allowOther: false },
+        { header: "enabled", question: "enabled", multiSelect: false, allowOther: false },
+      ],
+    });
+    expect(parsed).toEqual([
+      {
+        header: "color",
+        question: "color",
+        options: [{ label: "Blue", description: undefined, preview: undefined }],
+        multiSelect: false,
+        allowOther: false,
+        allowEmpty: false,
+        placeholder: undefined,
+        dismissLabel: undefined,
+      },
+      {
+        header: "features",
+        question: "features",
+        options: [{ label: "Search", description: undefined, preview: undefined }],
+        multiSelect: true,
+        allowOther: false,
+        allowEmpty: false,
+        placeholder: undefined,
+        dismissLabel: undefined,
+      },
+      {
+        header: "count",
+        question: "count",
+        options: [],
+        multiSelect: false,
+        allowOther: false,
+        allowEmpty: false,
+        placeholder: undefined,
+        dismissLabel: undefined,
+      },
+      {
+        header: "enabled",
+        question: "enabled",
+        options: [],
+        multiSelect: false,
+        allowOther: false,
+        allowEmpty: false,
+        placeholder: undefined,
+        dismissLabel: undefined,
+      },
+    ]);
+  });
+
   it("returns null for missing or malformed questions payloads", () => {
     expect(parseQuestionFormQuestions(null)).toBeNull();
     expect(parseQuestionFormQuestions({})).toBeNull();

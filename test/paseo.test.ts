@@ -206,6 +206,29 @@ describe("toPendingPermission", () => {
     );
     expect(questionBad.mappable).toBe(false);
 
+    const openCodeV2Question = toPendingPermission(
+      "a1",
+      fakePermissionRequest({
+        provider: "opencode",
+        name: "question",
+        kind: "question",
+        title: "Preferences",
+        actions: undefined,
+        input: {
+          questions: [
+            { header: "color", question: "color", options: [{ label: "Blue", value: "blue-id" }], multiSelect: false, allowOther: false },
+            { header: "features", question: "features", options: [{ label: "Search", value: "search-id" }], multiSelect: true, allowOther: false },
+            { header: "count", question: "count", options: undefined, multiSelect: false, allowOther: false },
+            { header: "enabled", question: "enabled", multiSelect: false, allowOther: false },
+          ],
+        },
+      }),
+    );
+    expect(openCodeV2Question.mappable).toBe(true);
+    expect(openCodeV2Question.questions).toHaveLength(4);
+    expect(openCodeV2Question.questions?.[2]?.options).toEqual([]);
+    expect(openCodeV2Question.questions?.[3]?.options).toEqual([]);
+
     expect(
       toPendingPermission("a1", fakePermissionRequest({ kind: "other", actions: undefined })).mappable,
     ).toBe(false);

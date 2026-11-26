@@ -631,7 +631,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
                 content: q.multiSelect ? "请选择（可多选）…" : "请选择…",
               },
               width: "fill",
-              required: !q.allowOther && !q.allowEmpty,
+              required: !q.allowOther,
               options: q.options.map((opt, optIdx) => ({
                 text: { tag: "plain_text", content: truncateLabel(opt.label, 60) },
                 value: String(optIdx),
