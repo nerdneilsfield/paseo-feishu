@@ -94,12 +94,16 @@ function textMsg(over: Record<string, unknown> = {}): Record<string, unknown> {
   };
 }
 
-function cardEvt(value: unknown, operatorOpenId = OWNER): Record<string, unknown> {
+function cardEvt(
+  value: unknown,
+  operatorOpenId = OWNER,
+  formValue?: Record<string, unknown>,
+): Record<string, unknown> {
   return {
     messageId: "om_card",
     chatId: "oc_dm",
     operator: { openId: operatorOpenId },
-    action: { value, tag: "button" },
+    action: { value, tag: "button", ...(formValue !== undefined ? { formValue } : {}) },
   };
 }
 
@@ -295,6 +299,55 @@ describe("cardAction 监听", () => {
     await fake.handlers["cardAction"]?.(cardEvt(action));
     expect(session.handleCardAction).toHaveBeenCalledWith(expect.objectContaining({ action }));
     expect(session.handleText).not.toHaveBeenCalled();
+    await feishu.stop();
+  });
+
+  test.each([
+    { action: "permission_action", t: "0123456789abcdef" },
+    { action: "question_option", t: "fedcba9876543210" },
+    { action: "question_dismiss", t: "0011223344556677" },
+  ])("parses short-token callback action %j", async (action) => {
+    const { feishu, fake } = setup();
+    const session = makeSession();
+    await feishu.start(session);
+    await fake.handlers["cardAction"]?.(cardEvt(action));
+    expect(session.handleCardAction).toHaveBeenCalledWith(expect.objectContaining({ action }));
+    await feishu.stop();
+  });
+
+  test("forwards formValue on question_submit card action", async () => {
+    const { feishu, fake } = setup();
+    const session = makeSession();
+    await feishu.start(session);
+    const formValue = { q0_sel: ["0", "1"], q0_txt: "custom" };
+    await fake.handlers["cardAction"]?.(
+      cardEvt({ t: "abcdef0123456789", action: "question_submit" }, OWNER, formValue),
+    );
+    expect(session.handleCardAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: { action: "question_submit", t: "abcdef0123456789" },
+        formValue,
+      }),
+    );
+    await feishu.stop();
+  });
+
+  test("rejects malformed short tokens for permission/question actions", async () => {
+    const { feishu, fake } = setup();
+    const session = makeSession();
+    await feishu.start(session);
+    for (const bad of [
+      { action: "permission_action", t: "short" },
+      { action: "question_submit", t: "0123456789ABCDEF" },
+      { action: "question_option", t: "0123456789abcdeg" },
+      { action: "question_dismiss" },
+    ]) {
+      const res = (await fake.handlers["cardAction"]?.(cardEvt(bad))) as {
+        toast: { type: string };
+      };
+      expect(res.toast.type).toBe("error");
+    }
+    expect(session.handleCardAction).not.toHaveBeenCalled();
     await feishu.stop();
   });
 

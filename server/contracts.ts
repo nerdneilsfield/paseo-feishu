@@ -399,10 +399,23 @@ export interface CardBuilders {
   }): FeishuCard;
   current(input: { agent: AgentSummary }): FeishuCard;
   /** 仅当 permission.mappable 为 true 时调用；否则调用 notice。 */
-  permission(input: { permission: PendingPermission; agentTitle: string }): FeishuCard;
+  permission(input: {
+    permission: PendingPermission;
+    agentTitle: string;
+    actions?: Array<{ action: PermissionAction; token: string }>;
+  }): FeishuCard;
+  question(input: {
+    permission: PendingPermission;
+    agentTitle: string;
+    optionTokens?: string[];
+    submitToken?: string;
+    dismissToken: string;
+    validationError?: string;
+  }): FeishuCard;
   permissionResolved(input: {
     agentTitle: string;
-    outcome: "allow" | "deny" | "resolved_elsewhere";
+    outcome: "allow" | "deny" | "answered" | "resolved_elsewhere" | "expired";
+    detail?: string;
   }): FeishuCard;
   notice(input: { title: string; text: string }): FeishuCard;
 }
@@ -420,6 +433,10 @@ export type CardAction =
   | { action: "select_agent"; agentId: string; pickerRevision: number }
   | { action: "refresh_agents"; pickerRevision: number }
   | { action: "page_agents"; page: number; pickerRevision: number }
+  | { action: "permission_action"; t: string }
+  | { action: "question_option"; t: string }
+  | { action: "question_submit"; t: string }
+  | { action: "question_dismiss"; t: string }
   | { action: "approve_permission"; agentId: string; requestId: string; cardRevision?: number }
   | { action: "deny_permission"; agentId: string; requestId: string; cardRevision?: number };
 
@@ -434,6 +451,7 @@ export interface IncomingCardAction {
   messageId: string;
   chatId: string;
   action: CardAction;
+  formValue?: Record<string, unknown>;
 }
 
 /** 卡片点击的同步响应：必须在 3 秒内由 channel.ts 返回，耗时工作放后台。 */

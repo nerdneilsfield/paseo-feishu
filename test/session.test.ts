@@ -161,6 +161,7 @@ const fakeCards: CardBuilders = {
   shellConfirm: (input) => ({ kind: "shellConfirm", ...input }) as FeishuCard,
   current: (input) => ({ kind: "current", agentId: input.agent.id, ...input }) as FeishuCard,
   permission: (input) => ({ kind: "permission", ...input }) as FeishuCard,
+  question: (input) => ({ kind: "question", ...input }) as FeishuCard,
   permissionResolved: (input) => ({ kind: "resolved", ...input }) as FeishuCard,
   notice: (input) => ({ kind: "notice", ...input }) as FeishuCard,
 };

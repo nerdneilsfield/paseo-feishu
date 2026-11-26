@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import type { AgentSummary, StatusSnapshot, WorkspaceSummary } from "../server/contracts.js";
+import type { AgentSummary, PendingPermission, StatusSnapshot, WorkspaceSummary } from "../server/contracts.js";
 import { excerpt } from "../server/history.js";
 import { createCardBuilders, displayTitle } from "../server/cards.js";
 
@@ -26,14 +26,19 @@ function workspace(id: string, name: string, agents: AgentSummary[], projectName
 function collectButtons(card: Record<string, unknown>): Array<Record<string, unknown>> {
   const body = card["body"] as { elements: Array<Record<string, unknown>> };
   const out: Array<Record<string, unknown>> = [];
-  for (const el of body.elements) {
-    if (el["tag"] !== "column_set") continue;
-    for (const col of el["columns"] as Array<Record<string, unknown>>) {
-      for (const inner of col["elements"] as Array<Record<string, unknown>>) {
-        if (inner["tag"] === "button") out.push(inner);
+  const walk = (nodes: Array<Record<string, unknown>>): void => {
+    for (const el of nodes) {
+      if (el["tag"] === "button") out.push(el);
+      else if (el["tag"] === "column_set") {
+        for (const col of el["columns"] as Array<Record<string, unknown>>) {
+          walk(col["elements"] as Array<Record<string, unknown>>);
+        }
+      } else if (el["tag"] === "form") {
+        walk(el["elements"] as Array<Record<string, unknown>>);
       }
     }
-  }
+  };
+  walk(body.elements);
   return out;
 }
 
@@ -44,7 +49,7 @@ function callbackValue(button: Record<string, unknown>): unknown {
   return callback?.["value"];
 }
 
-/** picker 把每条会话放进 column_set 的左侧列，这里一并收集，保持按文档顺序。 */
+/** picker 把每条会话放进 column_set 的左侧列，form 里也有 markdown，这里一并按文档顺序收集。 */
 function collectMarkdown(card: Record<string, unknown>): string {
   const body = card["body"] as { elements: Array<Record<string, unknown>> };
   const out: string[] = [];
@@ -55,11 +60,28 @@ function collectMarkdown(card: Record<string, unknown>): string {
         for (const col of node["columns"] as Array<Record<string, unknown>>) {
           walk(col["elements"] as Array<Record<string, unknown>>);
         }
+      } else if (node["tag"] === "form") {
+        walk(node["elements"] as Array<Record<string, unknown>>);
       }
     }
   };
   walk(body.elements);
   return out.join("\n");
+}
+
+function collectNestedForms(nodes: Array<Record<string, unknown>>, depth = 0): number {
+  let nested = 0;
+  for (const node of nodes) {
+    if (node["tag"] === "form") {
+      if (depth > 0) nested += 1;
+      nested += collectNestedForms(node["elements"] as Array<Record<string, unknown>>, depth + 1);
+    } else if (node["tag"] === "column_set") {
+      for (const col of node["columns"] as Array<Record<string, unknown>>) {
+        nested += collectNestedForms(col["elements"] as Array<Record<string, unknown>>, depth + 1);
+      }
+    }
+  }
+  return nested;
 }
 
 describe("schema 2.0", () => {
@@ -218,69 +240,258 @@ describe("session picker", () => {
 });
 
 describe("审批卡", () => {
-  const permInput = {
-    permission: {
-      requestId: "req-abc-123-xyz-000",
-      agentId: "agent-1",
-      kind: "tool" as const,
-      title: "运行命令",
-      summary: "仅展示这段摘要",
-      mappable: true,
-    },
-    agentTitle: "我的会话",
+  const perm: PendingPermission = {
+    requestId: "req-abc-123-xyz-000",
+    agentId: "agent-1",
+    kind: "tool",
+    title: "运行命令",
+    summary: "仅展示这段摘要",
+    actions: [
+      { id: "allow", label: "允许本次", behavior: "allow", variant: "primary" },
+      { id: "deny", label: "拒绝", behavior: "deny" },
+    ],
+    mappable: true,
   };
 
-  test("requestId 落在 value 序列化后前 128 字符内", () => {
-    const card = builders.permission(permInput);
-    const approve = collectButtons(card).find(
-      (b) => (callbackValue(b) as { action: string }).action === "approve_permission",
-    );
-    const deny = collectButtons(card).find(
-      (b) => (callbackValue(b) as { action: string }).action === "deny_permission",
-    );
-    expect(approve).toBeDefined();
-    expect(deny).toBeDefined();
-    for (const btn of [approve, deny]) {
-      const serialized = JSON.stringify(callbackValue(btn!));
-      expect(serialized.slice(0, 128)).toContain(permInput.permission.requestId);
-    }
-  });
-
-  test("不同请求生成不同 value（不撞 SDK 去重键）", () => {
-    const c1 = builders.permission(permInput);
-    const c2 = builders.permission(permInput);
-    const v1 = JSON.stringify(
-      callbackValue(
-        collectButtons(c1).find(
-          (b) => (callbackValue(b) as { action: string }).action === "approve_permission",
-        )!,
-      ),
-    );
-    const v2 = JSON.stringify(
-      callbackValue(
-        collectButtons(c2).find(
-          (b) => (callbackValue(b) as { action: string }).action === "approve_permission",
-        )!,
-      ),
-    );
-    expect(v1).not.toBe(v2);
-  });
-
-  test("展示权限摘要", () => {
-    const card = builders.permission({
-      permission: { ...permInput.permission, summary: "仅展示这段摘要" },
+  test("short token t 落在 value 序列化后前 128 字符内，且不同 token 生成不同 value", () => {
+    const c1 = builders.permission({
+      permission: perm,
       agentTitle: "我的会话",
+      actions: [
+        { action: perm.actions![0]!, token: "0000000000000001" },
+        { action: perm.actions![1]!, token: "0000000000000002" },
+      ],
     });
-    expect(collectMarkdown(card)).toContain("仅展示这段摘要");
+    const c2 = builders.permission({
+      permission: perm,
+      agentTitle: "我的会话",
+      actions: [
+        { action: perm.actions![0]!, token: "0000000000000003" },
+        { action: perm.actions![1]!, token: "0000000000000004" },
+      ],
+    });
+    const btns1 = collectButtons(c1);
+    expect(btns1).toHaveLength(2);
+    for (const btn of btns1) {
+      const serialized = JSON.stringify(callbackValue(btn));
+      expect(serialized.slice(0, 32)).toContain('"t":');
+      expect(serialized).toContain("permission_action");
+    }
+    expect(JSON.stringify(callbackValue(btns1[0]!))).not.toBe(
+      JSON.stringify(callbackValue(collectButtons(c2)[0]!)),
+    );
   });
 
-  test("已处理卡区分 allow/deny/resolved_elsewhere", () => {
-    const a = builders.permissionResolved({ agentTitle: "T", outcome: "allow" });
-    const d = builders.permissionResolved({ agentTitle: "T", outcome: "deny" });
+  test("支持 3+ 动作、plan 正文展示、mode 标题与摘要展示", () => {
+    const multi = builders.permission({
+      permission: {
+        ...perm,
+        actions: [
+          { id: "once", label: "允许本次", behavior: "allow" },
+          { id: "always", label: "总是允许", behavior: "allow" },
+          { id: "deny", label: "拒绝", behavior: "deny", variant: "danger" },
+        ],
+      },
+      agentTitle: "我的会话",
+      actions: [
+        { action: { id: "once", label: "允许本次", behavior: "allow" }, token: "a100000000000001" },
+        { action: { id: "always", label: "总是允许", behavior: "allow" }, token: "a100000000000002" },
+        { action: { id: "deny", label: "拒绝", behavior: "deny", variant: "danger" }, token: "a100000000000003" },
+      ],
+    });
+    const multiBtns = collectButtons(multi);
+    expect(multiBtns).toHaveLength(3);
+    expect((multiBtns[0]!["type"] as string)).toBe("primary");
+    expect((multiBtns[2]!["type"] as string)).toBe("default");
+
+    const planCard = builders.permission({
+      permission: {
+        requestId: "req-plan",
+        agentId: "agent-1",
+        kind: "plan",
+        title: "审批计划",
+        summary: "实施方案",
+        planText: "1. 更新卡片\n2. 补测试",
+        actions: [
+          { id: "implement", label: "开始实施", behavior: "allow", variant: "primary" },
+          { id: "implement_resume", label: "实施并恢复", behavior: "allow" },
+          { id: "reject", label: "拒绝", behavior: "deny" },
+        ],
+        mappable: true,
+      },
+      agentTitle: "计划会话",
+      actions: [
+        { action: { id: "implement", label: "开始实施", behavior: "allow", variant: "primary" }, token: "b100000000000001" },
+        { action: { id: "implement_resume", label: "实施并恢复", behavior: "allow" }, token: "b100000000000002" },
+        { action: { id: "reject", label: "拒绝", behavior: "deny" }, token: "b100000000000003" },
+      ],
+    });
+    expect((planCard["header"] as { title: { content: string } }).title.content).toContain("计划审阅");
+    expect(collectMarkdown(planCard)).toContain("1. 更新卡片");
+
+    const modeCard = builders.permission({
+      permission: { requestId: "req-mode", agentId: "a1", kind: "mode", title: "切换模式", summary: "切到 code", mappable: true },
+      agentTitle: "模式会话",
+      actions: [
+        { action: { id: "code", label: "切换", behavior: "allow" }, token: "c100000000000001" },
+        { action: { id: "reject", label: "取消", behavior: "deny" }, token: "c100000000000002" },
+      ],
+    });
+    expect((modeCard["header"] as { title: { content: string } }).title.content).toContain("模式切换");
+  });
+
+  test("已处理卡区分 allow/deny/answered/resolved_elsewhere/expired", () => {
+    const a = builders.permissionResolved({ agentTitle: "T", outcome: "allow", detail: "允许本次" });
+    const d = builders.permissionResolved({ agentTitle: "T", outcome: "deny", detail: "拒绝" });
+    const ans = builders.permissionResolved({ agentTitle: "T", outcome: "answered", detail: "Target: Prod" });
     const e = builders.permissionResolved({ agentTitle: "T", outcome: "resolved_elsewhere" });
-    expect(collectMarkdown(a)).toContain("已允许");
-    expect(collectMarkdown(d)).toContain("已拒绝");
+    const exp = builders.permissionResolved({ agentTitle: "T", outcome: "expired", detail: "会话已归档" });
+    expect(collectMarkdown(a)).toContain("已允许：允许本次");
+    expect(collectMarkdown(d)).toContain("已拒绝：拒绝");
+    expect(collectMarkdown(ans)).toContain("已回答：Target: Prod");
     expect(collectMarkdown(e)).toContain("Paseo");
+    expect(collectMarkdown(exp)).toContain("会话已归档");
+    expect((exp["header"] as { title: { content: string } }).title.content).toContain("已过期");
+  });
+});
+
+describe("提问卡（buttons / buttons_with_other / Card 2.0 form）", () => {
+  test("单题单选无 allowOther：直接选项按钮 + 跳过/取消按钮，不含 form", () => {
+    const card = builders.question({
+      permission: {
+        requestId: "req-q1",
+        agentId: "a1",
+        kind: "question",
+        title: "提问",
+        summary: "选择数据库",
+        questions: [
+          {
+            question: "Which DB?",
+            header: "Database",
+            options: [
+              { label: "Postgres", description: "ACID relational" },
+              { label: "SQLite" },
+            ],
+            multiSelect: false,
+            allowOther: false,
+            allowEmpty: false,
+          },
+        ],
+        mappable: true,
+      },
+      agentTitle: "我的会话",
+      optionTokens: ["0000000000000010", "0000000000000011"],
+      dismissToken: "0000000000000019",
+    });
+    const body = card["body"] as { elements: Array<Record<string, unknown>> };
+    expect(body.elements.some((el) => el["tag"] === "form")).toBe(false);
+    const btns = collectButtons(card);
+    expect(btns.map(callbackValue)).toEqual([
+      { t: "0000000000000010", action: "question_option" },
+      { t: "0000000000000011", action: "question_option" },
+      { t: "0000000000000019", action: "question_dismiss" },
+    ]);
+    expect(collectMarkdown(card)).toContain("ACID relational");
+  });
+
+  test("单题单选含 allowOther：选项按钮 + 顶层内嵌自定义 form + form 外取消按钮", () => {
+    const card = builders.question({
+      permission: {
+        requestId: "req-q2",
+        agentId: "a1",
+        kind: "question",
+        title: "提问",
+        summary: "选择框架",
+        questions: [
+          {
+            question: "Which framework?",
+            header: "Framework",
+            options: [{ label: "Vitest" }, { label: "Jest" }],
+            multiSelect: false,
+            allowOther: true,
+            allowEmpty: false,
+            placeholder: "输入其他框架",
+          },
+        ],
+        mappable: true,
+      },
+      agentTitle: "我的会话",
+      optionTokens: ["0000000000000020", "0000000000000021"],
+      submitToken: "0000000000000022",
+      dismissToken: "0000000000000029",
+      validationError: "请输入自定义回答",
+    });
+    const body = card["body"] as { elements: Array<Record<string, unknown>> };
+    expect(collectNestedForms(body.elements)).toBe(0);
+    const forms = body.elements.filter((el) => el["tag"] === "form");
+    expect(forms).toHaveLength(1);
+    const formElements = forms[0]!["elements"] as Array<Record<string, unknown>>;
+    expect(formElements.some((el) => el["tag"] === "input" && el["name"] === "q0_txt")).toBe(true);
+    const submitBtn = formElements.find((el) => el["tag"] === "button")!;
+    expect(submitBtn["form_action_type"]).toBe("submit");
+    expect(callbackValue(submitBtn)).toEqual({ t: "0000000000000022", action: "question_submit" });
+    // dismiss 按钮必须在 form 外（位于 column_set 中，不阻塞必填校验）
+    expect(formElements.some((el) => JSON.stringify(el).includes("question_dismiss"))).toBe(false);
+    expect(collectMarkdown(card)).toContain("请输入自定义回答");
+  });
+
+  test("多选、自由文本与多题使用 Card 2.0 顶层 form 容器与 select/multi_select/input 控件", () => {
+    const card = builders.question({
+      permission: {
+        requestId: "req-q3",
+        agentId: "a1",
+        kind: "question",
+        title: "配置",
+        summary: "填写配置",
+        questions: [
+          {
+            question: "Modules?",
+            header: "Modules",
+            options: [{ label: "Auth" }, { label: "Billing" }],
+            multiSelect: true,
+            allowOther: true,
+            allowEmpty: false,
+          },
+          {
+            question: "Region?",
+            header: "Region",
+            options: [{ label: "CN" }, { label: "US" }],
+            multiSelect: false,
+            allowOther: false,
+            allowEmpty: false,
+          },
+          {
+            question: "Comment?",
+            header: "Comment",
+            options: [],
+            multiSelect: false,
+            allowOther: false,
+            allowEmpty: true,
+          },
+        ],
+        mappable: true,
+      },
+      agentTitle: "多题会话",
+      submitToken: "0000000000000030",
+      dismissToken: "0000000000000031",
+    });
+    const body = card["body"] as { elements: Array<Record<string, unknown>> };
+    expect(collectNestedForms(body.elements)).toBe(0);
+    const form = body.elements.find((el) => el["tag"] === "form")!;
+    const formEls = form["elements"] as Array<Record<string, unknown>>;
+    const multi = formEls.find((el) => el["name"] === "q0_sel")!;
+    expect(multi["tag"]).toBe("multi_select_static");
+    expect((multi["options"] as Array<{ value: string }>).map((o) => o.value)).toEqual(["0", "1"]);
+    expect(formEls.some((el) => el["tag"] === "input" && el["name"] === "q0_txt")).toBe(true);
+    const single = formEls.find((el) => el["name"] === "q1_sel")!;
+    expect(single["tag"]).toBe("select_static");
+    expect(single["required"]).toBe(true);
+    const free = formEls.find((el) => el["name"] === "q2_txt")!;
+    expect(free["tag"]).toBe("input");
+    expect(free["required"]).toBe(false);
+    // dismiss 按钮在 form 外
+    expect(formEls.some((el) => JSON.stringify(el).includes("question_dismiss"))).toBe(false);
+    expect(collectButtons(card).some((b) => JSON.stringify(callbackValue(b)).includes("question_dismiss"))).toBe(true);
   });
 });
 
@@ -409,16 +620,24 @@ describe("reading hierarchy", () => {
   });
 
   test("deny is not styled as a destructive action", () => {
+    const actions = [
+      { id: "a", label: "允许本次", behavior: "allow" as const, variant: "primary" as const },
+      { id: "d", label: "拒绝", behavior: "deny" as const, variant: "danger" as const },
+    ];
     const card = at.permission({
-      permission: { requestId: "r1", agentId: "a1", kind: "tool", title: "t", summary: "s", mappable: true },
+      permission: { requestId: "r1", agentId: "a1", kind: "tool", title: "t", summary: "s", actions, mappable: true },
       agentTitle: "会话",
+      actions: [
+        { action: actions[0]!, token: "00000000000000aa" },
+        { action: actions[1]!, token: "00000000000000bb" },
+      ],
     });
     const deny = collectButtons(card).find(
-      (b) => (callbackValue(b) as { action: string }).action === "deny_permission",
+      (b) => (callbackValue(b) as { t?: string }).t === "00000000000000bb",
     );
     expect(deny!["type"]).not.toBe("danger");
     const approve = collectButtons(card).find(
-      (b) => (callbackValue(b) as { action: string }).action === "approve_permission",
+      (b) => (callbackValue(b) as { t?: string }).t === "00000000000000aa",
     );
     expect((approve!["text"] as { content: string }).content).toBe("允许本次");
   });

@@ -29,6 +29,8 @@ const FAILED_RESPONSE: CardResponse = {
 const OWNER_OPEN_ID_HINT =
   "open_id is scoped per Feishu app; verify PASEO_FEISHU_OWNER_OPEN_ID belongs to this app";
 
+const TOKEN_SCHEMA = z.string().regex(/^[0-9a-f]{16}$/);
+
 // value 里的 cardRevision 等多余字段会被 zod 默认 strip，只留下契约字段。
 const cardActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("navigate"), destination: z.enum(["sessions", "status", "overview", "history", "help", "commands"]) }),
@@ -55,6 +57,10 @@ const cardActionSchema = z.discriminatedUnion("action", [
   }),
   z.object({ action: z.literal("shell_confirm"), id: z.string().min(1) }),
   z.object({ action: z.literal("shell_cancel"), id: z.string().min(1) }),
+  z.object({ action: z.literal("permission_action"), t: TOKEN_SCHEMA }),
+  z.object({ action: z.literal("question_option"), t: TOKEN_SCHEMA }),
+  z.object({ action: z.literal("question_submit"), t: TOKEN_SCHEMA }),
+  z.object({ action: z.literal("question_dismiss"), t: TOKEN_SCHEMA }),
   z.object({
     action: z.literal("approve_permission"),
     agentId: z.string().min(1),
@@ -167,6 +173,7 @@ export function createFeishuChannel(
       messageId: evt.messageId,
       chatId: evt.chatId,
       action: parsed.data,
+      ...(evt.action.formValue !== undefined ? { formValue: evt.action.formValue } : {}),
     };
     return withMessageLog(evt.messageId, () => raceWithLoading(session.handleCardAction(incoming), evt.messageId));
   }

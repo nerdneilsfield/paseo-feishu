@@ -1,10 +1,12 @@
 import { excerpt } from "./history.js";
+import { questionCardMode, resolveDismissLabel } from "./permissions.js";
 import type {
   AgentStatus,
   AgentSummary,
   CardBuilders,
   FeishuCard,
   PendingShellCommand,
+  QuestionItem,
 } from "./contracts.js";
 
 // 飞书 Card JSON Schema 2.0 卡片构造器。
@@ -38,6 +40,7 @@ const PHASE_TEMPLATE: Record<string, string> = {
   "处理中": "blue",
   "正在使用工具": "blue",
   "等待授权": "orange",
+  "等待回答": "orange",
   "等待回答（请回 Paseo）": "orange",
   "已完成": "green",
   "失败": "red",
@@ -62,6 +65,45 @@ function button(
     width: "fill",
     behaviors: [{ type: "callback", value }],
   };
+}
+
+function submitButton(
+  content: string,
+  value: Record<string, unknown>,
+  type = "primary",
+  name = "submit_btn",
+): Record<string, unknown> {
+  return {
+    tag: "button",
+    name,
+    text: { tag: "plain_text", content },
+    type,
+    width: "fill",
+    form_action_type: "submit",
+    behaviors: [{ type: "callback", value }],
+  };
+}
+
+function truncateLabel(text: string, limit: number): string {
+  const clean = oneLine(text);
+  if (clean.length <= limit) return clean;
+  return `${clean.slice(0, Math.max(1, limit - 1))}…`;
+}
+
+function formatQuestionBlock(q: QuestionItem, index?: number): string {
+  const header = oneLine(q.header);
+  const title = header ? `**${header}**` : "**提问**";
+  const numbered = index !== undefined ? `${index + 1}. ${title}` : title;
+  const prompt = q.question.trim();
+  const lines = [numbered];
+  if (prompt) lines.push(prompt);
+  const withDesc = q.options.filter((o) => o.description && o.description.trim().length > 0);
+  if (withDesc.length > 0) {
+    for (const o of withDesc) {
+      lines.push(`- **${oneLine(o.label)}**：${oneLine(o.description!)}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 function actionRows(buttons: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
@@ -477,61 +519,222 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
     },
 
     permission(input) {
-      const { permission, agentTitle } = input;
-      approvalSeq += 1;
-      const cardRevision = approvalSeq;
-      // 键顺序固定：requestId 必须落在 JSON 序列化后前 128 字符内，
-      // 否则不同请求的审批按钮会撞 SDK 去重键。
-      const approveValue = {
-        action: "approve_permission",
-        requestId: permission.requestId,
-        agentId: permission.agentId,
-        cardRevision,
-      };
-      const denyValue = {
-        action: "deny_permission",
-        requestId: permission.requestId,
-        agentId: permission.agentId,
-        cardRevision,
-      };
+      const { permission, agentTitle, actions } = input;
       const shortId =
         permission.requestId.length > 12
           ? `…${permission.requestId.slice(-8)}`
           : permission.requestId;
+      const headerTitle =
+        permission.kind === "plan"
+          ? "Paseo · 计划审阅"
+          : permission.kind === "mode"
+            ? "Paseo · 模式切换"
+            : "Paseo · 审批请求";
+
+      const actionButtons: Array<Record<string, unknown>> = [];
+      if (actions && actions.length > 0) {
+        const hasExplicitPrimaryAllow = actions.some(
+          (a) => a.action.behavior === "allow" && a.action.variant === "primary",
+        );
+        const firstAllowIndex = actions.findIndex((a) => a.action.behavior === "allow");
+        actions.forEach((item, index) => {
+          // 拒绝是安全退出，不用红色 danger 或主按钮强调；强调留给执行动作。
+          const isPrimary =
+            item.action.behavior === "allow" &&
+            (hasExplicitPrimaryAllow
+              ? item.action.variant === "primary"
+              : index === firstAllowIndex);
+          // t 放最前面：确保短 token 落在 @larksuite/channel 128 字符去重键前缀内。
+          actionButtons.push(
+            button(
+              truncateLabel(item.action.label, 40),
+              { t: item.token, action: "permission_action" },
+              isPrimary ? "primary" : "default",
+            ),
+          );
+        });
+      } else {
+        approvalSeq += 1;
+        const cardRevision = approvalSeq;
+        actionButtons.push(
+          button(
+            "允许本次",
+            {
+              action: "approve_permission",
+              requestId: permission.requestId,
+              agentId: permission.agentId,
+              cardRevision,
+            },
+            "primary",
+          ),
+          button("拒绝", {
+            action: "deny_permission",
+            requestId: permission.requestId,
+            agentId: permission.agentId,
+            cardRevision,
+          }),
+        );
+      }
+
+      const elements: Array<Record<string, unknown>> = [
+        md(`**${displayTitle(agentTitle, "当前会话")}**`),
+        md(permission.summary),
+      ];
+      if (permission.kind === "plan" && permission.planText) {
+        elements.push(md(permission.planText));
+      }
+      elements.push(...actionRows(actionButtons));
+      elements.push(md(`请求 ${shortId}`));
+
       return {
         schema: SCHEMA,
         header: {
-          title: { tag: "plain_text", content: "Paseo · 审批请求" },
+          title: { tag: "plain_text", content: headerTitle },
           template: "orange",
         },
-        body: {
-          elements: [
-            md(`**${displayTitle(agentTitle, "当前会话")}**`),
-            // 只展示 summary：不带环境变量、完整输出或 Paseo 内部动作 ID。
-            md(permission.summary),
-            ...actionRows([
-              // 拒绝是安全退出，不该用红色 danger；把强调留给真正要执行的那一边。
-              button("允许本次", approveValue, "primary"),
-              button("拒绝", denyValue),
-            ]),
-            // 请求 ID 是排错线索，不是决策信息，放最后。
-            md(`请求 ${shortId}`),
-          ],
+        body: { elements },
+      };
+    },
+
+    question(input) {
+      const { permission, agentTitle, optionTokens = [], submitToken, dismissToken, validationError } = input;
+      const questions = permission.questions ?? [];
+      const mode = questionCardMode(questions);
+      const shortId =
+        permission.requestId.length > 12
+          ? `…${permission.requestId.slice(-8)}`
+          : permission.requestId;
+
+      const elements: Array<Record<string, unknown>> = [
+        md(`**${displayTitle(agentTitle, "当前会话")}**`),
+        ...(validationError ? [md(`⚠️ ${validationError}`)] : []),
+      ];
+
+      if (mode === "buttons" || mode === "buttons_with_other") {
+        const q = questions[0]!;
+        elements.push(md(formatQuestionBlock(q)));
+        const optBtns = q.options.map((opt, idx) =>
+          button(truncateLabel(opt.label, 40), {
+            t: optionTokens[idx] ?? "",
+            action: "question_option",
+          }),
+        );
+        elements.push(...actionRows(optBtns));
+        if (mode === "buttons_with_other") {
+          // form 必须置于 body.elements 顶层，不能嵌套在 column_set 内。
+          elements.push({
+            tag: "form",
+            name: "question_other_form",
+            elements: [
+              {
+                tag: "input",
+                name: "q0_txt",
+                placeholder: {
+                  tag: "plain_text",
+                  content: truncateLabel(q.placeholder || "其他（自定义回答）", 60),
+                },
+                width: "fill",
+                required: true,
+              },
+              submitButton(
+                "提交自定义回答",
+                { t: submitToken ?? "", action: "question_submit" },
+                "default",
+              ),
+            ],
+          });
+        }
+      } else {
+        const formElements: Array<Record<string, unknown>> = [];
+        questions.forEach((q, idx) => {
+          formElements.push(md(formatQuestionBlock(q, questions.length > 1 ? idx : undefined)));
+          if (q.options.length > 0) {
+            formElements.push({
+              tag: q.multiSelect ? "multi_select_static" : "select_static",
+              name: `q${idx}_sel`,
+              placeholder: {
+                tag: "plain_text",
+                content: q.multiSelect ? "请选择（可多选）…" : "请选择…",
+              },
+              width: "fill",
+              required: !q.allowOther && !q.allowEmpty,
+              options: q.options.map((opt, optIdx) => ({
+                text: { tag: "plain_text", content: truncateLabel(opt.label, 60) },
+                value: String(optIdx),
+              })),
+            });
+          }
+          if (q.options.length === 0 || q.allowOther) {
+            formElements.push({
+              tag: "input",
+              name: `q${idx}_txt`,
+              placeholder: {
+                tag: "plain_text",
+                content: truncateLabel(
+                  q.placeholder || (q.options.length > 0 ? "其他（自定义回答，选填）" : "请输入回答…"),
+                  60,
+                ),
+              },
+              width: "fill",
+              required: q.options.length === 0 && !q.allowEmpty,
+            });
+          }
+        });
+        formElements.push(
+          submitButton("提交回答", { t: submitToken ?? "", action: "question_submit" }, "primary"),
+        );
+        elements.push({
+          tag: "form",
+          name: "question_form",
+          elements: formElements,
+        });
+      }
+
+      // 跳过/取消按钮放在 form 外：点击取消不得被表单必填项拦截。
+      elements.push(
+        ...actionRows([
+          button(truncateLabel(resolveDismissLabel(questions), 30), {
+            t: dismissToken,
+            action: "question_dismiss",
+          }),
+        ]),
+      );
+      elements.push(md(`请求 ${shortId}`));
+
+      return {
+        schema: SCHEMA,
+        header: {
+          title: { tag: "plain_text", content: "Paseo · 提问" },
+          template: "orange",
         },
+        body: { elements },
       };
     },
 
     permissionResolved(input) {
       const outcomeText =
         input.outcome === "allow"
-          ? "已允许"
+          ? input.detail
+            ? `已允许：${input.detail}`
+            : "已允许"
           : input.outcome === "deny"
-            ? "已拒绝"
-            : "已在 Paseo 处理";
+            ? input.detail
+              ? `已拒绝：${input.detail}`
+              : "已拒绝"
+            : input.outcome === "answered"
+              ? input.detail
+                ? `已回答：${input.detail}`
+                : "已回答"
+              : input.outcome === "expired"
+                ? input.detail ?? "卡片已过期"
+                : "已在 Paseo 处理";
       return {
         schema: SCHEMA,
         header: {
-          title: { tag: "plain_text", content: "Paseo · 审批已处理" },
+          title: {
+            tag: "plain_text",
+            content: input.outcome === "expired" ? "Paseo · 请求已过期" : "Paseo · 已处理",
+          },
           template: "grey",
         },
         body: {

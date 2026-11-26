@@ -28,7 +28,7 @@ const feishuPort = (over: Partial<Record<string, unknown>> = {}) => ({
 
 const cards = {
   workspacePicker: () => ({}), sessionPicker: () => ({}), current: () => ({}), help: () => ({}),
-  history: () => ({}), reply: () => ({}), permission: () => ({}), permissionResolved: () => ({}),
+  history: () => ({}), reply: () => ({}), permission: () => ({}), question: () => ({}), permissionResolved: () => ({}),
   notice: () => ({}), overview: () => ({}),
 } as never;
 

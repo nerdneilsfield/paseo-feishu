@@ -1108,6 +1108,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return handlePermission(evt, action.agentId, action.requestId, true);
       case "deny_permission":
         return handlePermission(evt, action.agentId, action.requestId, false);
+      case "permission_action":
+      case "question_option":
+      case "question_submit":
+      case "question_dismiss":
+        return toast("info", "该请求已处理");
     }
   }
 
