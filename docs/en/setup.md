@@ -42,7 +42,7 @@ The plugin handles private chats only. You do not need any group-chat permission
 
 ## 3. Get your open_id
 
-The plugin responds to one user, identified by an open_id. An open_id starts with `ou_` and is specific to your app: the same person has a different open_id in a different app. An ID that starts with `cli_` is the App ID, not an open_id.
+The plugin responds to one user, identified by an `open_id` starting with `ou_`. **`open_id` is scoped strictly per Feishu/Lark app: the same person has a different `open_id` in each app.** For example, if you also run `orca-feishu` on the same machine under a separate Feishu app, do not copy its owner `open_id`; look up your `open_id` under this app specifically. Note that an ID starting with `cli_` is the App ID, not an `open_id`.
 
 1. Open the [API Explorer](https://open.feishu.cn/api-explorer).
 2. Search for the **Send message** API. On the **Query Parameters** tab, set `user_id_type` to `open_id`, then select **Copy open_id**.
@@ -56,16 +56,16 @@ Alternatively, call the **Obtain user ID via email or mobile number** API. It ne
 The plugin process inherits its environment from the daemon, so the variables must exist in the **daemon's** environment. Set them where you start the daemon:
 
 ```bash
-export FEISHU_APP_ID=<your App ID>
-export FEISHU_APP_SECRET=<your App Secret>
-export FEISHU_OWNER_OPEN_ID=<your open_id>
+export PASEO_FEISHU_APP_ID=<your App ID>
+export PASEO_FEISHU_APP_SECRET=<your App Secret>
+export PASEO_FEISHU_OWNER_OPEN_ID=<your open_id>
 ```
 
-Replace each `<…>` placeholder with the value from the previous steps. If a service manager or the desktop app starts the daemon, put the variables in that service's configuration. An `export` in your current terminal does not reach it. Restart the daemon after you set them.
+Replace each `<…>` placeholder with the value from the previous steps. To avoid collisions with other Feishu bridges running on the same host (such as `orca-feishu`'s `ORCA_FEISHU_*`), these three Feishu variables use the `PASEO_FEISHU_` prefix with **no fallback to legacy `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, or `FEISHU_OWNER_OPEN_ID`** (if any legacy name is set without its `PASEO_FEISHU_*` counterpart, startup fails immediately with the exact rename mapping). If a service manager or the desktop app starts the daemon, put the variables in that service's configuration. An `export` in your current terminal does not reach it. Restart the daemon after you set them.
 
 **When environment changes take effect:** the daemon inherits its startup environment, and the plugin inherits that environment and reads its configuration when it starts. Running `export` in another terminal or editing a shell configuration file after the daemon starts does not update the running daemon's environment. `paseo plugin reload paseo-feishu` restarts only the plugin; `paseo reload` reloads daemon configuration. Neither imports new environment variables from your terminal. After changing a variable, start the daemon again from the updated environment. A daemon restart interrupts running tasks, so wait for those tasks to finish.
 
-After changing `FEISHU_OWNER_OPEN_ID`, check `ownerId` in the new `startup.config.loaded` entry and confirm its last 6 characters match the expected user. If `feishu.policy.rejected` reports `sender_not_allowed`, compare its `senderId` and `ownerId`: a mismatch means the message reached the plugin, but the sender is not the configured authorized user, so the plugin sends no reply.
+After changing `PASEO_FEISHU_OWNER_OPEN_ID`, check `ownerId` in the new `startup.config.loaded` entry and confirm its last 6 characters match the expected user. If `feishu.policy.rejected` reports `sender_not_allowed`, compare its `senderId` and `ownerId`: a mismatch means the message reached the plugin, but the sender does not match the configured user (most often because the `open_id` came from a different Feishu app), so the plugin sends no reply.
 
 Set more variables only if they apply:
 
@@ -167,10 +167,11 @@ paseo plugin logs paseo-feishu
 | `paseo-feishu` is missing from `paseo plugin ls`, or its status is `disabled` | **Enable plugins** is off | Turn on the switch under **Settings > Plugins**. If you edited the config file, run `paseo reload`. |
 | Installation fails with `__dirname is not defined` | The plugin is an old version without `server/shim.ts` | Update the plugin to the latest version and reinstall. |
 | Installation fails with `requires Paseo <0.8.0` | `paseo-plugin.json` has no `requirements.paseo` | Restore the field with the value `>=0.8.0`. |
+| The log shows `legacy env var(s) are no longer supported; rename: …` | A legacy `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_OWNER_OPEN_ID` is set without its new name | Rename it to `PASEO_FEISHU_APP_ID`, `PASEO_FEISHU_APP_SECRET`, `PASEO_FEISHU_OWNER_OPEN_ID` in the daemon startup environment and restart the daemon |
 | The log shows `missing required env: …` | The variables did not reach the daemon process | Put them in the daemon's startup environment and restart the daemon. |
-| After changing `FEISHU_OWNER_OPEN_ID`, the log still shows the old `ownerId` or `sender_not_allowed` | The plugin still inherits the daemon's old startup environment | Update the environment that actually starts the daemon, then restart it from that environment after running tasks finish. Reloading only the plugin does not import your terminal's new variables. |
+| After changing `PASEO_FEISHU_OWNER_OPEN_ID`, the log still shows the old `ownerId` or `sender_not_allowed` | The plugin still inherits the daemon's old startup environment, or the `open_id` belongs to a different Feishu app | Update the environment that actually starts the daemon, restart it after running tasks finish, and verify the `open_id` was obtained from this Feishu app (`open_id` is app-scoped). |
 | The log shows `could not resolve bot identity` | Wrong App ID or App Secret, the Bot capability is off, or `FEISHU_DOMAIN` does not match your account | Check both values and the Bot capability. For a Lark account, set `FEISHU_DOMAIN=lark`. |
-| The plugin is `running` but messages get no reply | The app version is not published, `im.message.receive_v1` is not subscribed, the subscription method is not the long connection, or the sender is not `FEISHU_OWNER_OPEN_ID` | Recheck steps 5 and 6. Confirm that the open_id comes from this app. |
+| The plugin is `running` but messages get no reply | The app version is not published, `im.message.receive_v1` is not subscribed, the subscription method is not the long connection, or the sender is not `PASEO_FEISHU_OWNER_OPEN_ID` | Recheck steps 5 and 6. Confirm that the `open_id` comes from this app. |
 | The card arrives but its buttons do nothing | The `card.action.trigger` callback is not added, or its subscription method is not the long connection | Recheck steps 3 and 4 of section 5. |
 | The bot replies "Paseo 未连接，消息未发送" (Paseo not connected, message not sent) | The plugin cannot reach the daemon: wrong address, wrong password, or the daemon just restarted | Check `PASEO_URL` and `PASEO_PASSWORD`, and read the connection error in the log. |
 | The bot replies "发送结果不确定，请到 Paseo 核对，未自动重发" (result uncertain) | The message was submitted but the plugin received no confirmation | Look at the agent's conversation in Paseo and decide whether to resend. |

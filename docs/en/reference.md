@@ -12,20 +12,20 @@ The bot's replies and card labels are Chinese strings in version 0.2. This page 
 
 The plugin reads its configuration only from environment variables. It has no configuration file and no plugin settings. The daemon inherits its environment at startup; the plugin inherits that environment and reads its configuration once when it starts. Later terminal exports or shell configuration edits do not update the running daemon's environment. Neither `paseo plugin reload paseo-feishu` nor `paseo reload` imports your terminal's new environment variables. After changing a variable, start the daemon again from the updated environment. A daemon restart interrupts running tasks, so wait for those tasks to finish.
 
-After changing `FEISHU_OWNER_OPEN_ID`, check the last 6 characters of `ownerId` in the new `startup.config.loaded` entry to verify the value in use. `sender_not_allowed` means the SDK received the message, but its sender does not match the plugin's configured authorized user. The daemon can still hold an old value even when your terminal shows the correct one.
+After changing `PASEO_FEISHU_OWNER_OPEN_ID`, check the last 6 characters of `ownerId` in the new `startup.config.loaded` entry to verify the value in use. `sender_not_allowed` means the SDK received the message, but its sender does not match the plugin's configured authorized user. The daemon can still hold an old value even when your terminal shows the correct one. Note that **`open_id` is scoped strictly per Feishu/Lark app** (the same user has a different `open_id` in different Feishu/Lark apps running on the same host).
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `FEISHU_APP_ID` | Yes | none | App ID of the Feishu/Lark app. Starts with `cli_`. |
-| `FEISHU_APP_SECRET` | Yes | none | App Secret of the Feishu/Lark app. |
-| `FEISHU_OWNER_OPEN_ID` | Yes | none | open_id of the one authorized user. Starts with `ou_`. |
+| `PASEO_FEISHU_APP_ID` | Yes | none | App ID of the Feishu/Lark app. Starts with `cli_`. |
+| `PASEO_FEISHU_APP_SECRET` | Yes | none | App Secret of the Feishu/Lark app. |
+| `PASEO_FEISHU_OWNER_OPEN_ID` | Yes | none | open_id of the one authorized user in this app. Starts with `ou_` (app-scoped). |
 | `FEISHU_DOMAIN` | No | `feishu` | `feishu` or empty: Feishu in China (`https://open.feishu.cn`). `lark`: Lark international (`https://open.larksuite.com`). Any other value is used as a full URL, for a private deployment. The value is case-insensitive for `feishu` and `lark`. |
 | `PASEO_URL` | No | `ws://127.0.0.1:6767/ws` | WebSocket address of the Paseo daemon. |
 | `PASEO_PASSWORD` | No | none | Plaintext daemon password. Not needed when the daemon has no password. |
 | `STATE_FILE` | No | `$PASEO_HOME/plugins-data/paseo-feishu/state.json` | Path of the state file. |
 | `PASEO_HOME` | No | `~/.paseo` | Used only to derive the default `STATE_FILE`. |
 
-If any required variable is missing, the plugin writes the missing names to its log and stays idle. It connects to neither Paseo nor Feishu/Lark, and `paseo plugin ls` still shows `running`. An empty string counts as missing.
+Those three Feishu variables were renamed from `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, and `FEISHU_OWNER_OPEN_ID` to the `PASEO_FEISHU_*` prefix with no legacy compatibility fallback. If startup detects a non-empty legacy name whose new `PASEO_FEISHU_*` name is unset, it throws an error listing the required rename and stays idle; all other variable names are unchanged. If any required variable is missing or empty, the plugin logs the missing names and stays idle (neither Paseo nor Feishu/Lark connects, while `paseo plugin ls` still shows `running`).
 
 `PASEO_URL` accepts only a TCP WebSocket address. Unix sockets are not supported.
 
@@ -58,7 +58,7 @@ For each incoming message, the plugin applies the following rules in order and s
 
 | Condition | Behavior |
 | --- | --- |
-| The sender is not `FEISHU_OWNER_OPEN_ID`, the chat is not private, or the sender is a bot | Dropped without a reply. |
+| The sender is not `PASEO_FEISHU_OWNER_OPEN_ID`, the chat is not private, or the sender is a bot | Dropped without a reply. |
 | The message is not text | Dropped without a reply. |
 | The message is a local command listed above (including invalid `/help` or `/history` arguments) | Runs local navigation or replies with usage, without an agent turn. |
 | A session switch is in progress | Replies "切换中：此消息未发送，请切换后重发。" (switching; message not sent). |

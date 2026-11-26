@@ -2,7 +2,7 @@ import * as os from "node:os";
 import { createPaseoClient } from "@getpaseo/client";
 import type { PaseoAgent, PaseoClient } from "@getpaseo/client";
 import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
-import { logError, logInfo } from "./log.js";
+import { idHint, logError, logInfo } from "./log.js";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type {
   ActiveTurnBehavior,
@@ -303,10 +303,7 @@ export function createPaseoPort(
         await handle.send(text, behavior ? { activeTurnBehavior: behavior } : undefined);
         return { ok: true };
       } catch (err) {
-        console.error(
-          `[paseo-feishu] send failed agent=${agentId}:`,
-          err instanceof Error ? err.message : err,
-        );
+        logError("paseo.send.failed", err, { agentId: idHint(agentId) }, [config.paseoPassword ?? ""]);
         return { ok: false, reason: sendErrorReason(err) };
       }
     },
@@ -343,10 +340,7 @@ export function createPaseoPort(
         if (stillPending) return { ok: false, reason: "failed" };
         return { ok: true };
       } catch (err) {
-        console.error(
-          `[paseo-feishu] respondToPermission failed agent=${agentId} request=${requestId}:`,
-          err instanceof Error ? err.message : err,
-        );
+        logError("paseo.permission.respond.failed", err, { agentId: idHint(agentId), requestId }, [config.paseoPassword ?? ""]);
         return { ok: false, reason: "failed" };
       }
     },

@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({ paseo: vi.fn(), channel: vi.fn(), store: vi.fn
 vi.mock("../server/paseo", async original => ({ ...await original<typeof import("../server/paseo")>(), createPaseoPort: mocks.paseo }));
 vi.mock("../server/channel", () => ({ createFeishuChannel: mocks.channel }));
 vi.mock("../server/store", () => ({ createFileStore: mocks.store }));
+import { readConfig } from "../index.server.js";
+import { logError } from "../server/log.js";
 import contribute from "../index.server.js";
 
 function deferred<T>() {
@@ -22,9 +24,105 @@ const snapshot = {
 } as unknown as TimelinePage;
 
 beforeEach(() => {
-  vi.stubEnv("FEISHU_APP_ID", "test-app"); vi.stubEnv("FEISHU_APP_SECRET", "test-secret"); vi.stubEnv("FEISHU_OWNER_OPEN_ID", "owner");
+  vi.stubEnv("PASEO_FEISHU_APP_ID", "test-app");
+  vi.stubEnv("PASEO_FEISHU_APP_SECRET", "test-secret");
+  vi.stubEnv("PASEO_FEISHU_OWNER_OPEN_ID", "owner");
 });
 afterEach(() => { vi.unstubAllEnvs(); });
+
+describe("readConfig & log redaction", () => {
+  it("accepts PASEO_FEISHU_* vars while preserving FEISHU_DOMAIN, PASEO_URL, PASEO_PASSWORD, STATE_FILE, and PASEO_HOME", () => {
+    const cfg = readConfig({
+      PASEO_FEISHU_APP_ID: "cli_abc",
+      PASEO_FEISHU_APP_SECRET: "sec_123",
+      PASEO_FEISHU_OWNER_OPEN_ID: "ou_owner",
+      FEISHU_DOMAIN: "lark",
+      PASEO_URL: "ws://10.0.0.1:6767/ws",
+      PASEO_PASSWORD: "pw",
+      PASEO_HOME: "/custom/home",
+    });
+    expect(cfg).toEqual({
+      feishuAppId: "cli_abc",
+      feishuAppSecret: "sec_123",
+      feishuDomain: "https://open.larksuite.com",
+      ownerOpenId: "ou_owner",
+      paseoUrl: "ws://10.0.0.1:6767/ws",
+      paseoPassword: "pw",
+      stateFile: "/custom/home/plugins-data/paseo-feishu/state.json",
+    });
+
+    const withStateFile = readConfig({
+      PASEO_FEISHU_APP_ID: "cli_abc",
+      PASEO_FEISHU_APP_SECRET: "sec_123",
+      PASEO_FEISHU_OWNER_OPEN_ID: "ou_owner",
+      STATE_FILE: "/tmp/custom-state.json",
+    });
+    expect(withStateFile.stateFile).toBe("/tmp/custom-state.json");
+  });
+
+  it("throws rename error when legacy FEISHU_* env var is set and new PASEO_FEISHU_* var is unset", () => {
+    expect(() =>
+      readConfig({
+        FEISHU_APP_ID: "cli_old",
+        PASEO_FEISHU_APP_SECRET: "sec",
+        PASEO_FEISHU_OWNER_OPEN_ID: "ou_1",
+      }),
+    ).toThrow(/FEISHU_APP_ID -> PASEO_FEISHU_APP_ID/);
+
+    expect(() =>
+      readConfig({
+        FEISHU_APP_ID: "cli_old",
+        FEISHU_APP_SECRET: "sec_old",
+        FEISHU_OWNER_OPEN_ID: "ou_old",
+        PASEO_FEISHU_APP_ID: "   ",
+      }),
+    ).toThrow(
+      /FEISHU_APP_ID -> PASEO_FEISHU_APP_ID.*FEISHU_APP_SECRET -> PASEO_FEISHU_APP_SECRET.*FEISHU_OWNER_OPEN_ID -> PASEO_FEISHU_OWNER_OPEN_ID/,
+    );
+  });
+
+  it("succeeds using the new var when both old and new vars are set", () => {
+    const cfg = readConfig({
+      FEISHU_APP_ID: "cli_old",
+      FEISHU_APP_SECRET: "sec_old",
+      FEISHU_OWNER_OPEN_ID: "ou_old",
+      PASEO_FEISHU_APP_ID: "cli_new",
+      PASEO_FEISHU_APP_SECRET: "sec_new",
+      PASEO_FEISHU_OWNER_OPEN_ID: "ou_new",
+    });
+    expect(cfg.feishuAppId).toBe("cli_new");
+    expect(cfg.feishuAppSecret).toBe("sec_new");
+    expect(cfg.ownerOpenId).toBe("ou_new");
+  });
+
+  it("throws missing required env listing PASEO_FEISHU_* names when unset", () => {
+    expect(() => readConfig({})).toThrow(
+      /missing required env: PASEO_FEISHU_APP_ID, PASEO_FEISHU_APP_SECRET, PASEO_FEISHU_OWNER_OPEN_ID/,
+    );
+  });
+
+  it("redacts PASEO_FEISHU_APP_SECRET, PASEO_PASSWORD, and authToken/auth_token in logs", () => {
+    vi.stubEnv("PASEO_FEISHU_APP_SECRET", "super-app-secret");
+    vi.stubEnv("PASEO_PASSWORD", "super-paseo-pass");
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      logError(
+        "test.redact",
+        new Error(
+          'boom super-app-secret super-paseo-pass authToken="tok_abc" auth_token=tok_xyz',
+        ),
+      );
+      const output = errSpy.mock.calls.flat().join("\n");
+      expect(output).not.toContain("super-app-secret");
+      expect(output).not.toContain("super-paseo-pass");
+      expect(output).not.toContain("tok_abc");
+      expect(output).not.toContain("tok_xyz");
+      expect(output).toContain("[redacted]");
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+});
 
 describe("real startup assembly with restored session", () => {
   it.each(["connection first", "session first"])("%s starts observing a running binding without user input", async order => {

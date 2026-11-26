@@ -50,9 +50,9 @@ paseo plugin add github:nerdneilsfield/paseo-feishu
 1. 在启动 daemon 的环境里设置三个环境变量，然后重启 daemon。
 
    ```bash
-   export FEISHU_APP_ID=<App ID>
-   export FEISHU_APP_SECRET=<App Secret>
-   export FEISHU_OWNER_OPEN_ID=<你的 open_id，ou_ 开头>
+   export PASEO_FEISHU_APP_ID=<App ID>
+   export PASEO_FEISHU_APP_SECRET=<App Secret>
+   export PASEO_FEISHU_OWNER_OPEN_ID=<你的 open_id，ou_ 开头>
    ```
 
 2. 运行 `paseo plugin ls`，`paseo-feishu` 一行的状态是 `running`。
@@ -61,15 +61,15 @@ paseo plugin add github:nerdneilsfield/paseo-feishu
 
 插件在启动时读取环境变量。重载插件不会导入之后在终端里 export 的新值；修改变量后，等运行中的任务结束，再从更新后的环境重启 daemon。
 
-缺少必需的环境变量时，插件只在日志里写 `missing required env: …`，然后空载。用 `paseo plugin logs paseo-feishu` 查看。
+缺少必需的环境变量（或仍只设置了旧名 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_OWNER_OPEN_ID`）时，插件只在日志里写出错误并保持空载。用 `paseo plugin logs paseo-feishu` 查看。
 
 ## 配置
 
 | 环境变量 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `FEISHU_APP_ID` | 是 | 无 | 应用的 App ID |
-| `FEISHU_APP_SECRET` | 是 | 无 | 应用的 App Secret |
-| `FEISHU_OWNER_OPEN_ID` | 是 | 无 | 唯一被授权用户的 open_id |
+| `PASEO_FEISHU_APP_ID` | 是 | 无 | 应用的 App ID |
+| `PASEO_FEISHU_APP_SECRET` | 是 | 无 | 应用的 App Secret |
+| `PASEO_FEISHU_OWNER_OPEN_ID` | 是 | 无 | 唯一被授权用户在本应用下的 open_id（按飞书应用区分） |
 | `FEISHU_DOMAIN` | 否 | `feishu` | `feishu` 为国内版，`lark` 为国际版，其他值按完整 URL 处理（私有部署） |
 | `PASEO_URL` | 否 | `ws://127.0.0.1:6767/ws` | daemon 的 WebSocket 地址 |
 | `PASEO_PASSWORD` | 否 | 无 | daemon 设了密码时填写，明文 |

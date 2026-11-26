@@ -48,9 +48,9 @@ Complete the app setup in [Setup](docs/en/setup.md) first. Then:
 1. Set three environment variables in the environment that starts the daemon, and restart the daemon.
 
    ```bash
-   export FEISHU_APP_ID=<your App ID>
-   export FEISHU_APP_SECRET=<your App Secret>
-   export FEISHU_OWNER_OPEN_ID=<your open_id, starting with ou_>
+   export PASEO_FEISHU_APP_ID=<your App ID>
+   export PASEO_FEISHU_APP_SECRET=<your App Secret>
+   export PASEO_FEISHU_OWNER_OPEN_ID=<your open_id, starting with ou_>
    ```
 
 2. Run `paseo plugin ls`. The `paseo-feishu` row shows the status `running`.
@@ -59,15 +59,15 @@ Complete the app setup in [Setup](docs/en/setup.md) first. Then:
 
 The plugin reads environment variables at startup. Reloading the plugin does not import later terminal exports; after changing a variable, restart the daemon from the updated environment once running tasks have finished.
 
-If a required variable is missing, the plugin writes `missing required env: …` to its log and stays idle. Check it with `paseo plugin logs paseo-feishu`.
+If a required variable is missing (or a legacy `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_OWNER_OPEN_ID` is set without its `PASEO_FEISHU_*` name), the plugin writes the error to its log and stays idle. Check it with `paseo plugin logs paseo-feishu`.
 
 ## Configuration
 
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `FEISHU_APP_ID` | Yes | none | App ID of the Feishu/Lark app |
-| `FEISHU_APP_SECRET` | Yes | none | App Secret of the Feishu/Lark app |
-| `FEISHU_OWNER_OPEN_ID` | Yes | none | open_id of the one authorized user |
+| `PASEO_FEISHU_APP_ID` | Yes | none | App ID of the Feishu/Lark app |
+| `PASEO_FEISHU_APP_SECRET` | Yes | none | App Secret of the Feishu/Lark app |
+| `PASEO_FEISHU_OWNER_OPEN_ID` | Yes | none | open_id of the one authorized user (scoped per Feishu/Lark app) |
 | `FEISHU_DOMAIN` | No | `feishu` | `feishu` for China, `lark` for international, or a full URL for a private deployment |
 | `PASEO_URL` | No | `ws://127.0.0.1:6767/ws` | WebSocket address of the daemon |
 | `PASEO_PASSWORD` | No | none | Plaintext daemon password, if one is set |

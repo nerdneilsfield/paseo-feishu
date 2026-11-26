@@ -10,20 +10,20 @@
 
 插件只从环境变量读取配置，没有配置文件或插件设置项。daemon 在启动时继承启动环境；插件启动时从 daemon 继承环境，并读取一次配置。之后在终端 `export` 或修改 shell 配置文件，都不会更新已运行 daemon 的环境。`paseo plugin reload paseo-feishu` 和 `paseo reload` 不会导入终端的新环境变量。修改变量后，需要让 daemon 从更新后的启动环境重新启动；重启会中断运行中的任务，请在任务结束后操作。
 
-修改 `FEISHU_OWNER_OPEN_ID` 后，用新启动日志 `startup.config.loaded` 的 `ownerId` 末 6 位核对实际生效值。`sender_not_allowed` 表示消息已经到达 SDK，但发送者与插件实际读取的授权用户不一致；即使终端里变量正确，daemon 仍可能持有旧值。
+修改 `PASEO_FEISHU_OWNER_OPEN_ID` 后，用新启动日志 `startup.config.loaded` 的 `ownerId` 末 6 位核对实际生效值。`sender_not_allowed` 表示消息已经到达 SDK，但发送者与插件实际读取的授权用户不一致；即使终端里变量正确，daemon 仍可能持有旧值。注意 **`open_id` 按飞书应用严格区分**（同一个用户在同机运行的不同飞书应用下 `open_id` 不同）。
 
 | 变量 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `FEISHU_APP_ID` | 是 | 无 | 飞书应用的 App ID，以 `cli_` 开头 |
-| `FEISHU_APP_SECRET` | 是 | 无 | 飞书应用的 App Secret |
-| `FEISHU_OWNER_OPEN_ID` | 是 | 无 | 唯一被授权的飞书用户的 open_id，以 `ou_` 开头 |
+| `PASEO_FEISHU_APP_ID` | 是 | 无 | 飞书应用的 App ID，以 `cli_` 开头 |
+| `PASEO_FEISHU_APP_SECRET` | 是 | 无 | 飞书应用的 App Secret |
+| `PASEO_FEISHU_OWNER_OPEN_ID` | 是 | 无 | 唯一被授权的飞书用户在本应用下的 `open_id`，以 `ou_` 开头（按应用区分） |
 | `FEISHU_DOMAIN` | 否 | `feishu` | `feishu` 或留空：国内飞书（`https://open.feishu.cn`）；`lark`：国际版 Lark（`https://open.larksuite.com`）；其他值按完整 URL 使用（私有部署）。`feishu`、`lark` 不区分大小写 |
 | `PASEO_URL` | 否 | `ws://127.0.0.1:6767/ws` | daemon 的 WebSocket 地址 |
 | `PASEO_PASSWORD` | 否 | 无 | daemon 的明文密码。daemon 未设置密码时不需要 |
 | `STATE_FILE` | 否 | `$PASEO_HOME/plugins-data/paseo-feishu/state.json` | 状态文件路径 |
 | `PASEO_HOME` | 否 | `~/.paseo` | 仅用于推导 `STATE_FILE` 的默认路径 |
 
-必需变量缺失任何一个时，插件向日志写出缺失的变量名，然后保持空载：不连接 Paseo，不连接飞书，`paseo plugin ls` 仍显示 `running`。变量值为空字符串同样视为缺失。
+这三个飞书变量已从 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_OWNER_OPEN_ID` 改名为 `PASEO_FEISHU_*` 前缀，不保留旧名兼容。若启动时检测到某个旧名非空且对应新名未设置，插件会直接报错并指明对应新名后保持空载；其余变量名不变。必需变量缺失任何一个（含空字符串）时，插件同样向日志写出缺失的变量名并保持空载：不连接 Paseo，不连接飞书，`paseo plugin ls` 仍显示 `running`。
 
 `PASEO_URL` 只支持 TCP 的 WebSocket 地址。unix socket 不受支持。
 
@@ -56,7 +56,7 @@
 
 | 条件 | 行为 |
 | --- | --- |
-| 发送者不是 `FEISHU_OWNER_OPEN_ID`，或不是私聊，或发送者是机器人 | 丢弃，不回复 |
+| 发送者不是 `PASEO_FEISHU_OWNER_OPEN_ID`，或不是私聊，或发送者是机器人 | 丢弃，不回复 |
 | 不是文本消息 | 丢弃，不回复 |
 | 消息是上表本地命令（含 `/help`、`/history` 非法参数） | 本地导航或返回用法，不产生 Agent turn |
 | 正在切换会话 | 回复“切换中：此消息未发送，请切换后重发。” |

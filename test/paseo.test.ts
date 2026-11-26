@@ -233,6 +233,37 @@ describe("createPaseoPort", () => {
     }
   });
 
+  it("send 和 respondToPermission 失败通过 logError 输出并脱敏 paseoPassword", async () => {
+    const { client } = setupClient();
+    const port = createPaseoPort({ paseoUrl: "ws://x", paseoPassword: "secret-paseo-pw" });
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const s = refHandle(client, "s1");
+      s.refresh.mockResolvedValue({ agent: fakeSnapshot({ id: "s1" }), project: null });
+      s.send.mockRejectedValue(new Error("reject with secret-paseo-pw"));
+      await expect(port.send("s1", "hi")).resolves.toEqual({ ok: false, reason: "rejected" });
+
+      const p = refHandle(client, "p1");
+      p.refresh.mockImplementation(async () => {
+        p.pendingPermissions = [fakePermissionRequest()];
+        return { agent: fakeSnapshot({ id: "p1" }), project: null };
+      });
+      p.respondToPermission.mockRejectedValue(new Error("rpc fail secret-paseo-pw"));
+      await expect(port.respondToPermission("p1", "req-1", "allow")).resolves.toEqual({
+        ok: false,
+        reason: "failed",
+      });
+
+      const output = errSpy.mock.calls.flat().join("\n");
+      expect(output).toContain('"event":"paseo.send.failed"');
+      expect(output).toContain('"event":"paseo.permission.respond.failed"');
+      expect(output).not.toContain("secret-paseo-pw");
+      expect(output).toContain("[redacted]");
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
   it("respondToPermission：不在 pending 返回 not_pending，用对应 behavior 的 actionId", async () => {
     const { client } = setupClient();
     const port = createPaseoPort({ paseoUrl: "ws://x" });

@@ -26,6 +26,8 @@ const FORBIDDEN_RESPONSE: CardResponse = { toast: { type: "error", content: "无
 const FAILED_RESPONSE: CardResponse = {
   toast: { type: "error", content: "处理失败，请稍后重试" },
 };
+const OWNER_OPEN_ID_HINT =
+  "open_id is scoped per Feishu app; verify PASEO_FEISHU_OWNER_OPEN_ID belongs to this app";
 
 // value 里的 cardRevision 等多余字段会被 zod 默认 strip，只留下契约字段。
 const cardActionSchema = z.discriminatedUnion("action", [
@@ -130,7 +132,13 @@ export function createFeishuChannel(
       : msg.senderIsBot === true ? "bot_sender"
       : null;
     if (reason !== null) {
-      logInfo("feishu.message.rejected", { messageId: msg.messageId, reason, senderId: idHint(msg.senderId), ownerId: idHint(ownerOpenId) });
+      logInfo("feishu.message.rejected", {
+        messageId: msg.messageId,
+        reason,
+        senderId: idHint(msg.senderId),
+        ownerId: idHint(ownerOpenId),
+        ...(reason === "sender_not_allowed" ? { hint: OWNER_OPEN_ID_HINT } : {}),
+      });
       return null;
     }
     return {
@@ -148,7 +156,11 @@ export function createFeishuChannel(
       return INVALID_RESPONSE;
     }
     if (evt.operator.openId !== ownerOpenId) {
-      logInfo("feishu.card.action.rejected", { messageId: evt.messageId, reason: "sender_not_allowed" });
+      logInfo("feishu.card.action.rejected", {
+        messageId: evt.messageId,
+        reason: "sender_not_allowed",
+        hint: OWNER_OPEN_ID_HINT,
+      });
       return FORBIDDEN_RESPONSE;
     }
     const incoming: IncomingCardAction = {
@@ -196,7 +208,14 @@ export function createFeishuChannel(
           logInfo("feishu.event.observed", { eventType: "im.message.receive_v1", messageId: event?.message?.message_id, chatType: event?.message?.chat_type, contentType: event?.message?.message_type });
         }),
         channel.on("reject", (evt) => {
-          logInfo("feishu.policy.rejected", { messageId: evt.messageId, reason: evt.reason, senderId: idHint(evt.senderId), ownerId: idHint(ownerOpenId), chatId: idHint(evt.chatId) });
+          logInfo("feishu.policy.rejected", {
+            messageId: evt.messageId,
+            reason: evt.reason,
+            senderId: idHint(evt.senderId),
+            ownerId: idHint(ownerOpenId),
+            chatId: idHint(evt.chatId),
+            ...(evt.reason === "sender_not_allowed" ? { hint: OWNER_OPEN_ID_HINT } : {}),
+          });
         }),
         channel.on("error", (err) => logError("feishu.channel.error", err, {}, [config.feishuAppSecret])),
         channel.on("reconnecting", () => logInfo("feishu.reconnecting")),

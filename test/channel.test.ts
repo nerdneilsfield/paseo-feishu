@@ -190,6 +190,29 @@ describe("message 监听", () => {
     }
   });
 
+  test("sender_not_allowed 拒绝日志包含按应用区分 open_id 与 PASEO_FEISHU_OWNER_OPEN_ID 提示", async () => {
+    const info = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const { feishu, fake } = setup();
+      const session = makeSession();
+      await feishu.start(session);
+      fake.handlers["reject"]?.({ messageId: "om_r1", chatId: "oc_dm", senderId: OTHER, reason: "sender_not_allowed" });
+      await fake.handlers["message"]?.(textMsg({ messageId: "om_r2", senderId: OTHER }));
+      await fake.handlers["cardAction"]?.(cardEvt(VALID_SELECT, OTHER));
+      const lines = info.mock.calls
+        .flat()
+        .filter((l): l is string => typeof l === "string" && l.includes("sender_not_allowed"));
+      expect(lines).toHaveLength(3);
+      for (const line of lines) {
+        expect(line).toContain("PASEO_FEISHU_OWNER_OPEN_ID");
+        expect(line).toContain("app");
+      }
+      await feishu.stop();
+    } finally {
+      info.mockRestore();
+    }
+  });
+
   test("发送错误保留诊断字段并脱敏凭证、正文和请求对象", async () => {
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
     const info = vi.spyOn(console, "log").mockImplementation(() => {});

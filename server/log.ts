@@ -9,7 +9,7 @@ export function withMessageLog<T>(messageId: string, run: () => T): T {
 
 // 只输出诊断字段，不序列化 SDK/Axios 对象（其中可能含请求正文、请求头和凭证）。
 function redact(text: string, sensitive: readonly string[] = []): string {
-  for (const value of [process.env.FEISHU_APP_SECRET, process.env.PASEO_PASSWORD, ...sensitive]) {
+  for (const value of [process.env.PASEO_FEISHU_APP_SECRET, process.env.PASEO_PASSWORD, ...sensitive]) {
     if (value) text = text.split(value).join("[redacted]");
   }
   return text
@@ -22,7 +22,7 @@ function redact(text: string, sensitive: readonly string[] = []): string {
       }
     })
     .replace(/(Bearer\s+)\S+/gi, "$1[redacted]")
-    .replace(/((?:app_secret|access_token|refresh_token|password)["']?\s*[:=]\s*["']?)[^\s,"'}]+/gi, "$1[redacted]")
+    .replace(/((?:app_secret|access_token|refresh_token|auth_token|authToken|password)["']?\s*[:=]\s*["']?)[^\s,"'}]+/gi, "$1[redacted]")
     .slice(0, 1500);
 }
 

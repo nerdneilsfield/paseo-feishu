@@ -22,21 +22,39 @@ function resolveDomain(value: string | undefined): string | undefined {
   return v.toLowerCase() === "lark" ? LARK_DOMAIN : v;
 }
 
-/** 缺任何必需项都明确报错，不退化为无鉴权或空运行。 */
+const LEGACY_ENV_RENAMES = [
+  ["FEISHU_APP_ID", "PASEO_FEISHU_APP_ID"],
+  ["FEISHU_APP_SECRET", "PASEO_FEISHU_APP_SECRET"],
+  ["FEISHU_OWNER_OPEN_ID", "PASEO_FEISHU_OWNER_OPEN_ID"],
+] as const;
+
+const REQUIRED_ENV = [
+  "PASEO_FEISHU_APP_ID",
+  "PASEO_FEISHU_APP_SECRET",
+  "PASEO_FEISHU_OWNER_OPEN_ID",
+] as const;
+
+/** 缺任何必需项或仍沿用已废弃旧名时都明确报错，不退化为无鉴权或空运行。 */
 export function readConfig(env: NodeJS.ProcessEnv): PluginConfig {
-  const missing = ["FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_OWNER_OPEN_ID"].filter(
-    (k) => !env[k],
+  const legacy = LEGACY_ENV_RENAMES.filter(
+    ([oldKey, newKey]) => Boolean(env[oldKey]?.trim()) && !env[newKey]?.trim(),
   );
+  if (legacy.length > 0) {
+    throw new Error(
+      `paseo-feishu: legacy env var(s) are no longer supported; rename: ${legacy.map(([o, n]) => `${o} -> ${n}`).join(", ")}`,
+    );
+  }
+  const missing = REQUIRED_ENV.filter((k) => !env[k]?.trim());
   if (missing.length > 0) {
     throw new Error(`paseo-feishu: missing required env: ${missing.join(", ")}`);
   }
   const feishuDomain = resolveDomain(env.FEISHU_DOMAIN);
   const home = env.PASEO_HOME ?? join(homedir(), ".paseo");
   return {
-    feishuAppId: env.FEISHU_APP_ID!,
-    feishuAppSecret: env.FEISHU_APP_SECRET!,
+    feishuAppId: env.PASEO_FEISHU_APP_ID!.trim(),
+    feishuAppSecret: env.PASEO_FEISHU_APP_SECRET!.trim(),
     ...(feishuDomain ? { feishuDomain } : {}),
-    ownerOpenId: env.FEISHU_OWNER_OPEN_ID!,
+    ownerOpenId: env.PASEO_FEISHU_OWNER_OPEN_ID!.trim(),
     paseoUrl: env.PASEO_URL || DEFAULT_PASEO_URL,
     paseoPassword: env.PASEO_PASSWORD || undefined,
     stateFile: env.STATE_FILE || join(home, "plugins-data", "paseo-feishu", "state.json"),
