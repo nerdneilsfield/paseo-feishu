@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import { RECORD_LIMIT } from "./contracts.js";
 import type {
   AgentSummary,
@@ -5,10 +7,10 @@ import type {
   CardAction,
   CardResponse,
   FeishuCard,
-  FeishuPort,
   IncomingCardAction,
   IncomingText,
-  PaseoPort,
+  PendingPermission,
+  PermissionAction,
   PersistedState,
   SendResult,
   SessionController,
@@ -23,6 +25,14 @@ import { describeRisk } from "./shell.js";
 import { createLiveReplies } from "./live-replies.js";
 import { HistoryReadError, readHistory, type HistoryPosition } from "./history.js";
 import { logError, logInfo } from "./log.js";
+import {
+  buildActionResponse,
+  buildQuestionAnswerResponse,
+  buildQuestionDismissResponse,
+  buildQuestionSubmitAnswers,
+  buildSingleOptionAnswer,
+  questionCardMode,
+} from "./permissions.js";
 
 // channel 负责外部输入校验；这里负责绑定、去重、转发和卡片动作。
 // SWITCHING 只存在于内存；持久化的永远是最后一次成功的 Binding。
@@ -46,8 +56,29 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   let state: PersistedState = await storeDep.load();
   let switching = false;
-  // 审批在途集合：同一 requestId 的第二次点击（含相反按钮）在首个结果落定前一律拒绝。
+  // 审批/提问在途集合：同一 requestId 的第二次点击（含相反按钮）在首个结果落定前一律拒绝。
   const inFlightPermissions = new Set<string>();
+  interface OpenRequest {
+    requestId: string;
+    agentId: string;
+    chatId: string;
+    generation: number;
+    agentTitle: string;
+    permission: PendingPermission;
+    status: "open" | "in_flight" | "settled" | "expired";
+    sendStarted: boolean;
+    messageId: string | null;
+    deferredFinalCard: FeishuCard | null;
+    tokens: Set<string>;
+  }
+  type TokenBinding =
+    | { kind: "permission_action"; requestId: string; action: PermissionAction }
+    | { kind: "question_option"; requestId: string; optionIndex: number }
+    | { kind: "question_submit"; requestId: string }
+    | { kind: "question_dismiss"; requestId: string };
+  const openRequests = new Map<string, OpenRequest>();
+  const activeTokens = new Map<string, TokenBinding>();
+  const retiredTokens = new Map<string, string>();
   let closed = false;
   let generation = ++scopeGeneration;
   const navigationCards = new Map<string, { generation: number; chatId: string }>();
@@ -599,11 +630,19 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return { ok: true, depth: queue.length };
   }
 
+  function isAgentBlockedByPendingRequest(agentId: string): boolean {
+    if (hasOpenPendingRequests(agentId)) return true;
+    const scope = currentScope();
+    return Boolean(scope && scope.agentId === agentId && liveReplies.hasPendingPermissions(scope));
+  }
+
   /**
    * 本轮结束后把队列里的第一条发出去，一次只发一条：
    * 让每条排队的消息都能被单独的轮次承接，也避免一次塞爆 agent。
+   * 有待处理审批/提问时绝不出队（Paseo daemon 发普通消息会 clearPendingPermissions）。
    */
   async function flushQueueOnce(agentId: string): Promise<void> {
+    if (closed || !paseo.isReady() || isAgentBlockedByPendingRequest(agentId)) return;
     const queue = state.queue[agentId];
     if (!queue || queue.length === 0) return;
     const next = queue[0]!;
@@ -808,8 +847,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
     // agent 忙的时候，按用户选的行为处理：排队，或带 steer/interrupt 立即发。
-    // 忙闲以本地观察到的 turn 为准：那也是“本轮结束”事件能对上的依据。
-    const agentBusy = liveReplies.isTurnActive(targetScope);
+    // 待处理审批/提问同样算忙（例如 Codex plan / async question 回合空闲但仍等待确认）。
+    const agentBusy =
+      liveReplies.isTurnActive(targetScope) ||
+      isAgentBlockedByPendingRequest(targetAgentId);
     const behavior = state.sendBehavior;
     // queue 真正发出时用 steer：那时本轮已结束，steer 等于“在当前上下文继续”。
     const steerBehavior: ActiveTurnBehavior = "steer";
@@ -861,6 +902,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   async function handleSelect(evt: IncomingCardAction, agentId: string, rev: number): Promise<CardResponse> {
     const binding = state.binding;
+    if (binding && evt.chatId !== binding.chatId) {
+      return toast("error", "无操作权限");
+    }
     if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== rev) {
       return toast("warning", "卡片已过期，请重新打开");
     }
@@ -900,6 +944,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           );
           return;
         }
+        const prevAgentId = state.binding?.agentId ?? null;
         const nextRev = (state.binding?.pickerRevision ?? 0) + 1;
         const nextBindingRev = (state.binding?.bindingRevision ?? 0) + 1;
         state.binding = {
@@ -915,6 +960,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         // 落盘只影响崩溃恢复，不影响当前内存路由。
         switching = false;
         liveReplies.bind(currentScope());
+        if (prevAgentId && prevAgentId !== agentId) {
+          expireAgentRequests(prevAgentId, "会话已切换");
+        }
         try {
           await enqueueSave();
         } catch (err) {
@@ -939,6 +987,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   async function handlePickerRefresh(evt: IncomingCardAction, rev: number, page: number): Promise<CardResponse> {
     if (switching) return toast("loading", "正在切换，请稍候");
     const binding = state.binding;
+    if (binding && evt.chatId !== binding.chatId) {
+      return toast("error", "无操作权限");
+    }
     if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== rev) {
       return toast("warning", "卡片已过期，请重新打开");
     }
@@ -993,76 +1044,412 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return toast("loading", "正在刷新…");
   }
 
-  async function handlePermission(
-    evt: IncomingCardAction,
-    agentId: string,
+  function mintToken(): string {
+    return randomBytes(8).toString("hex");
+  }
+
+  function rememberRetiredToken(token: string, reason: string): void {
+    retiredTokens.set(token, reason);
+    if (retiredTokens.size > RECORD_LIMIT) {
+      const oldest = retiredTokens.keys().next();
+      if (!oldest.done) retiredTokens.delete(oldest.value);
+    }
+  }
+
+  function revokeRequestTokens(req: OpenRequest, reason: string): void {
+    for (const token of req.tokens) {
+      activeTokens.delete(token);
+      rememberRetiredToken(token, reason);
+    }
+    req.tokens.clear();
+  }
+
+  function hasOpenPendingRequests(agentId: string): boolean {
+    for (const req of openRequests.values()) {
+      if (req.agentId === agentId && (req.status === "open" || req.status === "in_flight")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function finalizeRequestCard(req: OpenRequest, finalCard: FeishuCard): void {
+    if (req.messageId) {
+      const messageId = req.messageId;
+      openRequests.delete(req.requestId);
+      runBackground(feishu.updateCard(messageId, finalCard), "permission_card_finalize");
+    } else if (req.sendStarted) {
+      req.deferredFinalCard = finalCard;
+    } else {
+      openRequests.delete(req.requestId);
+    }
+  }
+
+  function expireAgentRequests(agentId: string, reason: string): void {
+    for (const req of [...openRequests.values()]) {
+      if (req.agentId !== agentId || (req.status !== "open" && req.status !== "in_flight")) continue;
+      req.status = "expired";
+      revokeRequestTokens(req, "卡片已过期");
+      finalizeRequestCard(
+        req,
+        cards.permissionResolved({ agentTitle: req.agentTitle, outcome: "expired", detail: reason }),
+      );
+    }
+  }
+
+  function maybeFlushQueueAfterRequestResolved(agentId: string): void {
+    const scope = currentScope();
+    if (
+      !closed &&
+      paseo.isReady() &&
+      scope &&
+      scope.agentId === agentId &&
+      !liveReplies.isTurnActive(scope) &&
+      !isAgentBlockedByPendingRequest(agentId) &&
+      queuedCount(agentId) > 0
+    ) {
+      runBackground(flushQueueOnce(agentId), "queue_flush");
+    }
+  }
+
+  function buildInteractiveCard(req: OpenRequest, validationError?: string): FeishuCard {
+    const { permission, agentTitle } = req;
+    if (permission.kind === "question" && permission.questions) {
+      const questions = permission.questions;
+      const mode = questionCardMode(questions);
+      const optionTokens: string[] = [];
+      let submitToken: string | undefined;
+      if (mode === "buttons" || mode === "buttons_with_other") {
+        questions[0]!.options.forEach((_, optionIndex) => {
+          const t = mintToken();
+          optionTokens.push(t);
+          req.tokens.add(t);
+          activeTokens.set(t, { kind: "question_option", requestId: req.requestId, optionIndex });
+        });
+      }
+      if (mode === "buttons_with_other" || mode === "form") {
+        submitToken = mintToken();
+        req.tokens.add(submitToken);
+        activeTokens.set(submitToken, { kind: "question_submit", requestId: req.requestId });
+      }
+      const dismissToken = mintToken();
+      req.tokens.add(dismissToken);
+      activeTokens.set(dismissToken, { kind: "question_dismiss", requestId: req.requestId });
+      return cards.question({
+        permission,
+        agentTitle,
+        ...(optionTokens.length > 0 ? { optionTokens } : {}),
+        ...(submitToken ? { submitToken } : {}),
+        dismissToken,
+        ...(validationError ? { validationError } : {}),
+      });
+    }
+
+    const actions = permission.actions ?? [];
+    const pairs = actions.map((action) => {
+      const token = mintToken();
+      req.tokens.add(token);
+      activeTokens.set(token, { kind: "permission_action", requestId: req.requestId, action });
+      return { action, token };
+    });
+    return cards.permission({ permission, agentTitle, actions: pairs });
+  }
+
+  async function onPermissionRequested(
+    scope: BindingScope,
+    agentTitle: string,
+    permission: PendingPermission,
+  ): Promise<void> {
+    if (closed || !isCurrentScope(scope)) return;
+    if (state.decidedPermissions[permission.requestId] || openRequests.has(permission.requestId)) return;
+
+    const req: OpenRequest = {
+      requestId: permission.requestId,
+      agentId: permission.agentId,
+      chatId: scope.chatId,
+      generation: scope.generation,
+      agentTitle,
+      permission,
+      status: "open",
+      sendStarted: false,
+      messageId: null,
+      deferredFinalCard: null,
+      tokens: new Set(),
+    };
+    openRequests.set(permission.requestId, req);
+
+    const notified = await markNotified(`perm:${permission.requestId}`);
+    if (!notified || closed || !isCurrentScope(scope) || req.status !== "open" || state.decidedPermissions[permission.requestId]) {
+      openRequests.delete(permission.requestId);
+      return;
+    }
+
+    const card = permission.mappable
+      ? buildInteractiveCard(req)
+      : cards.notice({
+          title: permission.kind === "question" ? "Paseo · 需要回答" : "Paseo · 需要操作",
+          text: `**${agentTitle}**\n\n${permission.summary}\n\n请回 Paseo ${permission.kind === "question" ? "回答" : "处理"}。`,
+        });
+
+    req.sendStarted = true;
+    runBackground(
+      (async () => {
+        let messageId: string | null = null;
+        try {
+          messageId = await feishu.sendCard(scope.chatId, card);
+        } catch (err) {
+          logErr("permission card send", err);
+          if (permission.mappable && permission.kind === "question" && req.status === "open" && !closed && isCurrentScope(scope)) {
+            revokeRequestTokens(req, "卡片已过期");
+            try {
+              messageId = await feishu.sendCard(
+                scope.chatId,
+                cards.notice({
+                  title: "Paseo · 需要回答",
+                  text: `**${agentTitle}**\n\n${permission.summary}\n\n请回 Paseo 回答。`,
+                }),
+              );
+            } catch (fallbackErr) {
+              logErr("question notice fallback send", fallbackErr);
+            }
+          }
+        }
+        if (messageId === null) {
+          req.sendStarted = false;
+          if (req.status !== "open") openRequests.delete(req.requestId);
+          return;
+        }
+        req.messageId = messageId;
+        if (req.deferredFinalCard) {
+          const finalCard = req.deferredFinalCard;
+          req.deferredFinalCard = null;
+          if (req.status !== "open") openRequests.delete(req.requestId);
+          await feishu.updateCard(messageId, finalCard);
+          return;
+        }
+        if (closed || !isCurrentScope(scope)) {
+          req.status = "expired";
+          revokeRequestTokens(req, "卡片已过期");
+          openRequests.delete(req.requestId);
+          await feishu.updateCard(
+            messageId,
+            cards.permissionResolved({ agentTitle, outcome: "expired", detail: "会话已切换" }),
+          );
+        }
+      })(),
+      "permission_requested",
+    );
+  }
+
+  async function onPermissionResolved(
+    scope: BindingScope,
+    agentTitle: string,
     requestId: string,
-    approve: boolean,
+  ): Promise<void> {
+    if (closed || !isCurrentScope(scope)) return;
+    liveReplies.resolvePendingPermission(requestId);
+    if (!(await markPermissionDecided(requestId, "resolved_elsewhere", "external"))) return;
+    if (closed || !isCurrentScope(scope)) return;
+    const req = openRequests.get(requestId);
+    if (req) {
+      req.status = "settled";
+      revokeRequestTokens(req, "该请求已处理");
+      finalizeRequestCard(
+        req,
+        cards.permissionResolved({ agentTitle, outcome: "resolved_elsewhere" }),
+      );
+    }
+    maybeFlushQueueAfterRequestResolved(scope.agentId);
+  }
+
+  async function onAgentArchived(scope: BindingScope, agentTitle: string): Promise<void> {
+    if (closed || !isCurrentScope(scope)) return;
+    expireAgentRequests(scope.agentId, "会话已归档");
+    const dropped = [...(state.queue[scope.agentId] ?? [])];
+    if (dropped.length > 0) {
+      delete state.queue[scope.agentId];
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save queue clear on archive", err);
+      }
+    }
+    runBackground(
+      (async () => {
+        await safeSendText(scope.chatId, `${agentTitle} 已归档，当前绑定不可用，请重新选择会话。`);
+        if (dropped.length > 0) {
+          const lines = dropped
+            .map((q, i) => `${i + 1}. ${q.text.replace(/\s+/g, " ").slice(0, 200)}`)
+            .join("\n");
+          await safeSendText(
+            scope.chatId,
+            `以下 ${dropped.length} 条排队消息因会话归档已清空，未发出：\n${lines}`,
+          );
+        }
+      })(),
+      "agent_archived",
+    );
+  }
+
+  async function handleTokenAction(
+    evt: IncomingCardAction,
+    action: Extract<
+      CardAction,
+      { action: "permission_action" | "question_option" | "question_submit" | "question_dismiss" }
+    >,
   ): Promise<CardResponse> {
-    const decision = approve ? "allow" : "deny";
     const binding = state.binding;
-    if (!binding?.agentId || agentId !== binding.agentId || evt.chatId !== binding.chatId) {
+    if (!binding) return toast("info", retiredTokens.get(action.t) ?? "卡片已过期");
+    if (evt.chatId !== binding.chatId) return toast("error", "无操作权限");
+
+    const entry = activeTokens.get(action.t);
+    if (!entry) {
+      return toast("info", retiredTokens.get(action.t) ?? "卡片已过期");
+    }
+    if (entry.kind !== action.action) {
+      return toast("error", "请求无效，请使用最新卡片重试");
+    }
+    const req = openRequests.get(entry.requestId);
+    if (
+      !req ||
+      !binding.agentId ||
+      req.generation !== generation ||
+      req.agentId !== binding.agentId ||
+      req.chatId !== evt.chatId
+    ) {
+      return toast("info", "卡片已过期");
+    }
+    if (state.decidedPermissions[req.requestId] || req.status === "settled") {
       return toast("info", "该请求已处理");
     }
-    if (state.decidedPermissions[requestId] || inFlightPermissions.has(requestId)) {
+    if (req.status === "expired") {
+      return toast("info", "卡片已过期");
+    }
+    if (req.status === "in_flight" || inFlightPermissions.has(req.requestId)) {
       return toast("info", "该请求已处理或正在处理");
     }
     if (!paseo.isReady()) return toast("error", "Paseo 未连接，消息未发送");
-    // 第一个 await 之前同步占位：「允许」「拒绝」两个按钮的 value 不同，SDK 去重挡不住，
-    // 快速连点会向 daemon 并发提交两个冲突的决定。后台任务结束（成功或失败）才释放。
-    inFlightPermissions.add(requestId);
-    const release = (): void => {
-      inFlightPermissions.delete(requestId);
-    };
-    const targetAgent = binding.agentId;
-    const targetChat = binding.chatId;
+
+    let response: AgentPermissionResponse;
+    let outcome: "allow" | "deny" | "answered";
+    let detail: string | undefined;
+
+    if (entry.kind === "permission_action") {
+      response = buildActionResponse(entry.action);
+      outcome = entry.action.behavior;
+      detail = entry.action.label;
+    } else if (entry.kind === "question_option") {
+      const q0 = req.permission.questions?.[0];
+      const built = q0 ? buildSingleOptionAnswer(q0, entry.optionIndex) : null;
+      if (!built) return toast("error", "请求无效，请使用最新卡片重试");
+      response = buildQuestionAnswerResponse(built.answers, req.permission.rawInput);
+      outcome = "answered";
+      detail = built.summary;
+    } else if (entry.kind === "question_dismiss") {
+      const questions = req.permission.questions ?? [];
+      response = buildQuestionDismissResponse(questions, req.permission.rawInput);
+      outcome = response.behavior === "allow" ? "answered" : "deny";
+      detail = response.behavior === "allow" ? "已跳过" : "已取消";
+    } else {
+      const questions = req.permission.questions ?? [];
+      const mode = questionCardMode(questions) === "buttons_with_other" ? "buttons_with_other" : "form";
+      const validated = buildQuestionSubmitAnswers(questions, evt.formValue, mode);
+      if (!validated.ok) {
+        // @larksuite/channel 去重键不含 formValue：校验失败必须换发新 token 并刷新卡片，否则用户改完重提会被吞。
+        revokeRequestTokens(req, "请求已更新，请使用最新卡片重试");
+        const refreshed = buildInteractiveCard(req, validated.error);
+        const cardMessageId = req.messageId ?? evt.messageId;
+        runBackground(feishu.updateCard(cardMessageId, refreshed), "question_validation_refresh");
+        return toast("warning", validated.error);
+      }
+      response = buildQuestionAnswerResponse(validated.answers, req.permission.rawInput);
+      outcome = "answered";
+      detail = validated.summary;
+    }
+
+    // 同步占位：同一 requestId 的第二次点击（包括相反按钮）在首个结果落定前一律拒绝。
+    req.status = "in_flight";
+    inFlightPermissions.add(req.requestId);
+    const requestId = req.requestId;
+    const targetAgent = req.agentId;
+    const targetChat = req.chatId;
+    const fallbackMsgId = evt.messageId;
     runBackground(
       (async () => {
         try {
           let res: { ok: true } | { ok: false; reason: string };
           try {
-            res = await paseo.respondToPermission(
-              targetAgent,
-              requestId,
-              decision === "allow" ? { behavior: "allow" } : { behavior: "deny", message: "Denied by user" },
-            );
+            res = await paseo.respondToPermission(targetAgent, requestId, response);
           } catch (err) {
             logErr("respondToPermission", err);
+            if (req.status === "in_flight") req.status = "open";
             await safeSendText(targetChat, "审批提交时发生错误，未重复提交，请到 Paseo 核对。");
             return;
           }
           if (!res.ok) {
             if (res.reason === "not_pending") {
+              const wasExpired = req.status === "expired";
+              if (!wasExpired) req.status = "settled";
+              revokeRequestTokens(req, wasExpired ? "卡片已过期" : "该请求已处理");
+              liveReplies.resolvePendingPermission(requestId);
               await markPermissionDecided(requestId, "resolved_elsewhere", "local");
+              if (!wasExpired) {
+                const resolvedCard = cards.permissionResolved({
+                  agentTitle: req.agentTitle,
+                  outcome: "resolved_elsewhere",
+                });
+                const cardId = req.messageId ?? fallbackMsgId;
+                if (cardId) {
+                  openRequests.delete(requestId);
+                  await feishu.updateCard(cardId, resolvedCard).catch((err) => logErr("updateCard resolved_elsewhere", err));
+                } else {
+                  finalizeRequestCard(req, resolvedCard);
+                }
+              }
               await safeSendText(targetChat, "该请求已处理。");
+              maybeFlushQueueAfterRequestResolved(targetAgent);
               return;
             }
+            if (req.status === "in_flight") req.status = "open";
             await safeSendText(targetChat, `审批未成功（${res.reason}），未重复提交，请到 Paseo 核对。`);
             return;
           }
-          state.decidedPermissions[requestId] = { decision, at: now() };
+
+          const wasExpired = req.status === "expired";
+          if (!wasExpired) {
+            req.status = "settled";
+          }
+          revokeRequestTokens(req, wasExpired ? "卡片已过期" : "该请求已处理");
+          liveReplies.resolvePendingPermission(requestId);
+          state.decidedPermissions[requestId] = { decision: outcome, at: now() };
           trimInMemory();
           try {
             await enqueueSave();
           } catch (err) {
             logErr("save permission decision", err);
           }
-          try {
-            await feishu.updateCard(
-              evt.messageId,
-              cards.permissionResolved({ agentTitle: "当前会话", outcome: decision }),
-            );
-          } catch (err) {
-            logErr(`updateCard ${short(evt.messageId)}`, err);
-            await safeSendText(targetChat, `审批已提交（${decision}），但卡片更新失败。`);
+
+          if (!wasExpired) {
+            const cardId = req.messageId ?? fallbackMsgId;
+            try {
+              await feishu.updateCard(
+                cardId,
+                cards.permissionResolved({ agentTitle: req.agentTitle, outcome, detail }),
+              );
+            } catch (err) {
+              logErr(`updateCard ${short(cardId)}`, err);
+              await safeSendText(targetChat, `已提交（${detail ?? outcome}），但卡片更新失败。`);
+            }
+            if (req.messageId || !req.sendStarted) openRequests.delete(requestId);
           }
+          maybeFlushQueueAfterRequestResolved(targetAgent);
         } finally {
-          release();
+          inFlightPermissions.delete(requestId);
         }
       })(),
       "permission_decision",
     );
-    return toast("loading", "正在处理审批…");
+    return toast("loading", req.permission.kind === "question" ? "正在提交回答…" : "正在处理审批…");
   }
 
   async function handleCardAction(evt: IncomingCardAction): Promise<CardResponse> {
@@ -1080,6 +1467,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return toast("loading", "正在读取历史…");
       case "select_workspace": {
         const binding = state.binding;
+        if (binding && evt.chatId !== binding.chatId) return toast("error", "无操作权限");
         if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== action.pickerRevision) {
           return toast("warning", "卡片已过期，请重新打开");
         }
@@ -1088,6 +1476,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       }
       case "back_workspaces": {
         const binding = state.binding;
+        if (binding && evt.chatId !== binding.chatId) return toast("error", "无操作权限");
         if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== action.pickerRevision) {
           return toast("warning", "卡片已过期，请重新打开");
         }
@@ -1104,15 +1493,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return handlePickerRefresh(evt, action.pickerRevision, 0);
       case "page_agents":
         return handlePickerRefresh(evt, action.pickerRevision, action.page);
-      case "approve_permission":
-        return handlePermission(evt, action.agentId, action.requestId, true);
-      case "deny_permission":
-        return handlePermission(evt, action.agentId, action.requestId, false);
       case "permission_action":
       case "question_option":
       case "question_submit":
       case "question_dismiss":
-        return toast("info", "该请求已处理");
+        return handleTokenAction(evt, action);
     }
   }
 
@@ -1131,7 +1516,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   async function markPermissionDecided(
     requestId: string,
-    decision: "allow" | "deny" | "resolved_elsewhere",
+    decision: "allow" | "deny" | "answered" | "resolved_elsewhere",
     origin: "local" | "external" = "external",
   ): Promise<boolean> {
     if (closed) return false;
@@ -1156,6 +1541,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     generation = ++scopeGeneration;
     history = null;
     navigationCards.clear();
+    openRequests.clear();
+    activeTokens.clear();
+    retiredTokens.clear();
     await saveChain;
     await Promise.allSettled([...pending]);
     await saveChain;
@@ -1165,8 +1553,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     liveReplies,
     /** 由 notifications 在轮次结束时调用：把队列里的下一条发出去。 */
     flushQueue(agentId: string) {
-      if (!closed && paseo.isReady()) runBackground(flushQueueOnce(agentId), "queue_flush");
+      if (!closed && paseo.isReady() && !isAgentBlockedByPendingRequest(agentId)) {
+        runBackground(flushQueueOnce(agentId), "queue_flush");
+      }
     },
+    onPermissionRequested,
+    onPermissionResolved,
+    onAgentArchived,
     resumeObservation() {
       const scope = currentScope();
       if (scope && paseo.isReady()) void liveReplies.ensureReady(scope, false);

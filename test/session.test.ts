@@ -92,7 +92,7 @@ class FakePaseo implements PaseoPort {
   /** 设置后 respondToPermission 会挂起到它 resolve，用来制造「在途」窗口。 */
   respondGate: Promise<void> | null = null;
   pendings = new Map<string, PendingPermission[]>();
-  responds: Array<{ agentId: string; requestId: string; decision: PermissionDecision }> = [];
+  responds: Array<{ agentId: string; requestId: string; decision: PermissionDecision; response: AgentPermissionResponse }> = [];
   respondResult: { ok: true } | { ok: false; reason: "not_pending" | "not_connected" | "failed" } = {
     ok: true,
   };
@@ -122,7 +122,7 @@ class FakePaseo implements PaseoPort {
     const pending = this.pendings.get(agentId)?.find(p => p.requestId === requestId);
     if (!pending) return { ok: false, reason: "not_pending" };
     if (!pending.mappable) return { ok: false, reason: "failed" };
-    this.responds.push({ agentId, requestId, decision: response.behavior });
+    this.responds.push({ agentId, requestId, decision: response.behavior, response });
     if (this.respondGate) await this.respondGate;
     return this.respondResult;
   }
@@ -647,42 +647,81 @@ describe("session: send outcomes + readiness", () => {
   });
 });
 
-describe("session: permissions (A07)", () => {
+describe("session: permissions, questions, busy gating & archive (A07)", () => {
   const perm: PendingPermission = {
     requestId: "req-1",
     agentId: "a1",
     kind: "tool",
     title: "run tests",
     summary: "npm test",
+    actions: [
+      { id: "allow", label: "允许本次", behavior: "allow", variant: "primary", synthetic: true },
+      { id: "deny", label: "拒绝", behavior: "deny", variant: "secondary", intent: "dismiss", synthetic: true },
+    ],
     mappable: true,
   };
 
-  async function boundWithPending(): Promise<Fixture> {
-    const fx = await setup([agent({ id: "a1" })]);
+  async function boundAgent(id = "a1", extras: AgentSummary[] = []): Promise<Fixture> {
+    const fx = await setup([agent({ id }), ...extras]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
-    await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
-    fx.paseo.pendings.set("a1", [perm]);
+    const updatesBefore = fx.feishu.updates.length;
+    await fx.session.handleCardAction(await selectAction(fx, picker, id));
+    await vi.waitFor(() => expect(fx.feishu.updates.length).toBeGreaterThan(updatesBefore));
+    await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe(id));
     return fx;
   }
 
-  function approveEvt(fx: Fixture, requestId = "req-1"): IncomingCardAction {
+  async function emitRequest(
+    fx: Fixture,
+    request: PendingPermission = perm,
+    agentTitle = "会话A",
+  ): Promise<{ card: Record<string, unknown>; messageId: string }> {
+    const list = fx.paseo.pendings.get(request.agentId) ?? [];
+    if (request.mappable && !list.some((p) => p.requestId === request.requestId)) {
+      fx.paseo.pendings.set(request.agentId, [...list, request]);
+    }
+    const before = fx.feishu.cards.length;
+    await fx.session.onPermissionRequested(fx.session.currentScope()!, agentTitle, request);
+    await vi.waitFor(() => expect(fx.feishu.cards.length).toBe(before + 1));
     return {
-      messageId: "perm-card-1",
-      chatId: CHAT,
-      action: { action: "approve_permission", agentId: "a1", requestId },
+      card: fx.feishu.cards.at(-1)!.card as Record<string, unknown>,
+      messageId: `picker-${fx.feishu.seq}`,
     };
   }
 
-  it("happy path: approve responds once, marks card resolved, second click is a no-op", async () => {
-    const fx = await boundWithPending();
-    const res = await fx.session.handleCardAction(approveEvt(fx));
+  function permActionToken(card: Record<string, unknown>, actionId: string): string {
+    const actions = card["actions"] as Array<{ action: { id: string }; token: string }>;
+    const found = actions.find((a) => a.action.id === actionId);
+    if (!found) throw new Error(`missing action token for ${actionId}`);
+    return found.token;
+  }
+
+  it("happy path: tool approve responds with synthetic allow, marks card resolved, second click is a no-op", async () => {
+    const fx = await boundAgent();
+    const { card, messageId } = await emitRequest(fx, perm, "Codex");
+    const allowToken = permActionToken(card, "allow");
+    const updatesBefore = fx.feishu.updates.length;
+
+    const res = await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
     expect(res.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
-    expect(fx.paseo.responds[0]).toEqual({ agentId: "a1", requestId: "req-1", decision: "allow" });
-    await vi.waitFor(() => expect(fx.feishu.updates.length).toBeGreaterThan(0));
+    expect(fx.paseo.responds[0]?.response).toEqual({ behavior: "allow" });
+    await vi.waitFor(() => expect(fx.feishu.updates.length).toBeGreaterThan(updatesBefore));
+    expect(fx.feishu.updates.at(-1)?.card).toMatchObject({
+      kind: "resolved",
+      agentTitle: "Codex",
+      outcome: "allow",
+    });
 
-    const again = await fx.session.handleCardAction(approveEvt(fx));
+    const again = await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
     expect(again.toast.content).toContain("该请求已处理");
     expect(fx.paseo.responds).toHaveLength(1);
     const st = await createFileStore(fx.storePath).load();
@@ -690,60 +729,96 @@ describe("session: permissions (A07)", () => {
   });
 
   it("in-flight approve blocks an opposite deny click: daemon sees exactly one decision", async () => {
-    const fx = await boundWithPending();
+    const fx = await boundAgent();
+    const { card, messageId } = await emitRequest(fx);
+    const allowToken = permActionToken(card, "allow");
+    const denyToken = permActionToken(card, "deny");
+
     let open!: () => void;
     fx.paseo.respondGate = new Promise<void>((r) => void (open = r));
-    const first = await fx.session.handleCardAction(approveEvt(fx));
+    const first = await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
     expect(first.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
 
-    const deny: IncomingCardAction = {
-      ...approveEvt(fx),
-      action: { action: "deny_permission", agentId: "a1", requestId: "req-1" },
-    };
-    const second = await fx.session.handleCardAction(deny);
+    const second = await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: denyToken },
+    });
     expect(second.toast.content).toContain("处理");
     expect(fx.paseo.responds).toHaveLength(1);
 
     open();
     await vi.waitFor(() => expect(fx.feishu.updates.length).toBeGreaterThan(0));
-    expect(fx.paseo.responds).toEqual([{ agentId: "a1", requestId: "req-1", decision: "allow" }]);
+    expect(fx.paseo.responds).toHaveLength(1);
+    expect(fx.paseo.responds[0]?.decision).toBe("allow");
   });
 
   it("a resolved hook arriving during a local submission does not relabel it as handled elsewhere", async () => {
-    const fx = await boundWithPending();
+    const fx = await boundAgent();
+    const { card, messageId } = await emitRequest(fx);
+    const allowToken = permActionToken(card, "allow");
+    const updatesBefore = fx.feishu.updates.length;
+
     let open!: () => void;
     fx.paseo.respondGate = new Promise<void>((r) => void (open = r));
-    await fx.session.handleCardAction(approveEvt(fx));
+    await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
     await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
 
-    // 用户刚点「允许」，daemon 的 permission_resolved 先到：这次就是本地下发的，
-    // 不能写成 resolved_elsewhere，否则卡片会被改成“已在 Paseo 处理”。
+    await fx.session.onPermissionResolved(fx.session.currentScope()!, "会话A", "req-1");
     expect(await fx.session.markPermissionDecided("req-1", "resolved_elsewhere")).toBe(false);
 
     open();
-    await vi.waitFor(() => expect(fx.feishu.updates.length).toBeGreaterThan(0));
-    const st = await createFileStore(fx.storePath).load();
-    expect(st.decidedPermissions["req-1"]?.decision).toBe("allow");
+    await vi.waitFor(() => expect(fx.feishu.updates.length).toBeGreaterThan(updatesBefore));
+    await vi.waitFor(async () => {
+      const st = await createFileStore(fx.storePath).load();
+      expect(st.decidedPermissions["req-1"]?.decision).toBe("allow");
+    });
   });
 
   it("a failed respond releases the slot so the user can retry", async () => {
-    const fx = await boundWithPending();
+    const fx = await boundAgent();
+    const { card, messageId } = await emitRequest(fx);
+    const allowToken = permActionToken(card, "allow");
+
     fx.paseo.respondResult = { ok: false, reason: "failed" };
-    await fx.session.handleCardAction(approveEvt(fx));
+    await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
     await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
     await vi.waitFor(() => expect(fx.feishu.texts.at(-1)?.text).toContain("审批未成功"));
 
     fx.paseo.respondResult = { ok: true };
-    const retry = await fx.session.handleCardAction(approveEvt(fx));
+    const retry = await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
     expect(retry.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(2));
   });
 
   it("A07: desktop pre-resolved request cannot be re-approved", async () => {
-    const fx = await boundWithPending();
-    fx.paseo.pendings.set("a1", []); // 桌面端已处理，pending 里没有了
-    const res = await fx.session.handleCardAction(approveEvt(fx));
+    const fx = await boundAgent();
+    const { card, messageId } = await emitRequest(fx);
+    const allowToken = permActionToken(card, "allow");
+
+    fx.paseo.pendings.set("a1", []);
+    const res = await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
     expect(res.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.feishu.texts.at(-1)?.text).toContain("该请求已处理"));
     expect(fx.paseo.responds).toHaveLength(0);
@@ -751,27 +826,358 @@ describe("session: permissions (A07)", () => {
     expect(st.decidedPermissions["req-1"]?.decision).toBe("resolved_elsewhere");
   });
 
-  it("unmappable pending request is not approved", async () => {
-    const fx = await boundWithPending();
-    fx.paseo.pendings.set("a1", [{ ...perm, mappable: false }]);
-    const res = await fx.session.handleCardAction(approveEvt(fx));
-    expect(res.toast.type).toBe("loading");
-    await vi.waitFor(() => expect(fx.feishu.texts.at(-1)?.text).toContain("审批未成功"));
-    expect(fx.paseo.responds).toHaveLength(0);
-  });
-
-  it("stale agent in the button value is rejected without side effects", async () => {
-    const fx = await boundWithPending();
-    const res = await fx.session.handleCardAction({
-      messageId: "perm-card-1",
+  it("supports 3+ action tool/plan/mode requests passing selectedActionId", async () => {
+    const fx = await boundAgent();
+    const planReq: PendingPermission = {
+      requestId: "req-plan",
+      agentId: "a1",
+      kind: "plan",
+      title: "ExitPlanMode",
+      summary: "Plan ready",
+      planText: "Step 1",
+      actions: [
+        { id: "implement", label: "Implement", behavior: "allow", variant: "primary" },
+        { id: "implement_resume", label: "Implement & resume", behavior: "allow" },
+        { id: "reject", label: "Reject", behavior: "deny" },
+      ],
+      mappable: true,
+    };
+    const { card, messageId } = await emitRequest(fx, planReq, "Planner");
+    const resumeToken = permActionToken(card, "implement_resume");
+    await fx.session.handleCardAction({
+      messageId,
       chatId: CHAT,
-      action: { action: "deny_permission", agentId: "other-agent", requestId: "req-1" },
+      action: { action: "permission_action", t: resumeToken },
     });
-    expect(res.toast.content).toContain("该请求已处理");
-    expect(fx.paseo.responds).toHaveLength(0);
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
+    expect(fx.paseo.responds[0]?.response).toEqual({
+      behavior: "allow",
+      selectedActionId: "implement_resume",
+    });
+
+    const modeReq: PendingPermission = {
+      requestId: "req-mode",
+      agentId: "a1",
+      kind: "mode",
+      title: "Switch mode",
+      summary: "Switch to code",
+      actions: [
+        { id: "code", label: "Code", behavior: "allow" },
+        { id: "stay", label: "Stay", behavior: "deny" },
+      ],
+      mappable: true,
+    };
+    const modeRes = await emitRequest(fx, modeReq, "ACP");
+    const stayToken = permActionToken(modeRes.card, "stay");
+    await fx.session.handleCardAction({
+      messageId: modeRes.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: stayToken },
+    });
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(2));
+    expect(fx.paseo.responds[1]?.response).toEqual({
+      behavior: "deny",
+      selectedActionId: "stay",
+      message: "Denied by user",
+    });
   });
 
+  it("handles single-select question button, allowOther custom form + validation retry token rotation, multi-select, free-text & dismiss", async () => {
+    const fx = await boundAgent();
 
+    // 1. 单题单选 + allowOther：校验失败必须换发新 token 并 updateCard，旧 token 被拒
+    const qOtherReq: PendingPermission = {
+      requestId: "req-q-other",
+      agentId: "a1",
+      kind: "question",
+      title: "Pick framework",
+      summary: "Choose framework",
+      rawInput: {
+        questions: [{ question: "Framework?", header: "Framework", options: [{ label: "Vitest" }], allowOther: true }],
+        trace: "orig",
+      },
+      questions: [
+        {
+          question: "Framework?",
+          header: "Framework",
+          options: [{ label: "Vitest" }],
+          multiSelect: false,
+          allowOther: true,
+          allowEmpty: false,
+        },
+      ],
+      mappable: true,
+    };
+    const q1 = await emitRequest(fx, qOtherReq, "QA");
+    const oldSubmitToken = q1.card["submitToken"] as string;
+    expect(oldSubmitToken).toMatch(/^[0-9a-f]{16}$/);
+
+    // 空输入提交表单 -> 校验失败，换新 token 并刷新卡片
+    const updatesBefore = fx.feishu.updates.length;
+    const invalidRes = await fx.session.handleCardAction({
+      messageId: q1.messageId,
+      chatId: CHAT,
+      action: { action: "question_submit", t: oldSubmitToken },
+      formValue: { q0_txt: "   " },
+    });
+    expect(invalidRes.toast.type).toBe("warning");
+    await vi.waitFor(() => expect(fx.feishu.updates).toHaveLength(updatesBefore + 1));
+    const refreshed = fx.feishu.updates.at(-1)!.card as Record<string, unknown>;
+    const newSubmitToken = refreshed["submitToken"] as string;
+    expect(newSubmitToken).not.toBe(oldSubmitToken);
+    expect(refreshed["validationError"]).toBeTruthy();
+
+    // 点击旧 token 被拒绝
+    const staleClick = await fx.session.handleCardAction({
+      messageId: q1.messageId,
+      chatId: CHAT,
+      action: { action: "question_submit", t: oldSubmitToken },
+      formValue: { q0_txt: "Mocha" },
+    });
+    expect(staleClick.toast.content).toContain("请求已更新");
+
+    // 用新 token 提交自定义回答成功
+    const okCustom = await fx.session.handleCardAction({
+      messageId: q1.messageId,
+      chatId: CHAT,
+      action: { action: "question_submit", t: newSubmitToken },
+      formValue: { q0_txt: "Mocha" },
+    });
+    expect(okCustom.toast.type).toBe("loading");
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
+    expect(fx.paseo.responds[0]?.response).toEqual({
+      behavior: "allow",
+      updatedInput: {
+        questions: qOtherReq.rawInput!["questions"],
+        trace: "orig",
+        answers: { Framework: "Mocha" },
+      },
+    });
+    await vi.waitFor(async () => {
+      const st1 = await createFileStore(fx.storePath).load();
+      expect(st1.decidedPermissions["req-q-other"]?.decision).toBe("answered");
+    });
+
+    // 2. 多题表单提交（多选 + 自由文本）
+    const qFormReq: PendingPermission = {
+      requestId: "req-q-multi",
+      agentId: "a1",
+      kind: "question",
+      title: "Config",
+      summary: "Config form",
+      rawInput: { trace: 2 },
+      questions: [
+        {
+          question: "Modules?",
+          header: "Modules",
+          options: [{ label: "Auth" }, { label: "Billing" }, { label: "Logs" }],
+          multiSelect: true,
+          allowOther: true,
+          allowEmpty: false,
+        },
+        {
+          question: "Notes?",
+          header: "Notes",
+          options: [],
+          multiSelect: false,
+          allowOther: false,
+          allowEmpty: false,
+        },
+      ],
+      mappable: true,
+    };
+    const q2 = await emitRequest(fx, qFormReq, "QA");
+    await fx.session.handleCardAction({
+      messageId: q2.messageId,
+      chatId: CHAT,
+      action: { action: "question_submit", t: q2.card["submitToken"] as string },
+      formValue: { q0_sel: ["0", "2"], q0_txt: "Metrics", q1_txt: "Ship fast" },
+    });
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(2));
+    expect(fx.paseo.responds[1]?.response).toEqual({
+      behavior: "allow",
+      updatedInput: {
+        trace: 2,
+        answers: { Modules: "Auth, Logs, Metrics", Notes: "Ship fast" },
+      },
+    });
+
+    // 3. 单选一键按钮
+    const qBtnReq: PendingPermission = {
+      requestId: "req-q-btn",
+      agentId: "a1",
+      kind: "question",
+      title: "Pick",
+      summary: "Pick one",
+      questions: [
+        {
+          question: "DB?",
+          header: "Database",
+          options: [{ label: "Postgres" }, { label: "SQLite" }],
+          multiSelect: false,
+          allowOther: false,
+          allowEmpty: false,
+        },
+      ],
+      mappable: true,
+    };
+    const q3 = await emitRequest(fx, qBtnReq, "QA");
+    const optTokens = q3.card["optionTokens"] as string[];
+    await fx.session.handleCardAction({
+      messageId: q3.messageId,
+      chatId: CHAT,
+      action: { action: "question_option", t: optTokens[1]! },
+    });
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(3));
+    expect(fx.paseo.responds[2]?.response).toEqual({
+      behavior: "allow",
+      updatedInput: { answers: { Database: "SQLite" } },
+    });
+
+    // 4. allowEmpty 全为空选项时点跳过发送空答案 allow；否则发 deny
+    const qEmptyReq: PendingPermission = {
+      requestId: "req-q-empty",
+      agentId: "a1",
+      kind: "question",
+      title: "Optional",
+      summary: "Optional notes",
+      questions: [
+        {
+          question: "Extra?",
+          header: "Extra",
+          options: [],
+          multiSelect: false,
+          allowOther: false,
+          allowEmpty: true,
+        },
+      ],
+      mappable: true,
+    };
+    const q4 = await emitRequest(fx, qEmptyReq, "QA");
+    await fx.session.handleCardAction({
+      messageId: q4.messageId,
+      chatId: CHAT,
+      action: { action: "question_dismiss", t: q4.card["dismissToken"] as string },
+    });
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(4));
+    expect(fx.paseo.responds[3]?.response).toEqual({
+      behavior: "allow",
+      updatedInput: { answers: { Extra: "" } },
+    });
+  });
+
+  it("rejects group-forwarded card actions with chatId !== binding.chatId and expires open request cards on session switch", async () => {
+    const fx = await boundAgent("a1", [agent({ id: "a2" })]);
+    const { card, messageId } = await emitRequest(fx, perm, "会话A");
+    const allowToken = permActionToken(card, "allow");
+
+    // 群聊转发点击（chatId 不一致）被拒绝且无副作用
+    const groupReq = await fx.session.handleCardAction({
+      messageId,
+      chatId: "oc_group_forwarded",
+      action: { action: "permission_action", t: allowToken },
+    });
+    expect(groupReq.toast.type).toBe("error");
+    expect(groupReq.toast.content).toContain("无操作权限");
+    expect(fx.paseo.responds).toHaveLength(0);
+
+    // 选择卡上的群聊点击也被拒绝
+    await fx.session.handleText(text({ messageId: "m-pick-grp", text: "/sessions" }));
+    const st = await createFileStore(fx.storePath).load();
+    const grpPicker = await fx.session.handleCardAction({
+      messageId: st.binding!.pickerMessageId!,
+      chatId: "oc_group_forwarded",
+      action: { action: "refresh_agents", pickerRevision: st.binding!.pickerRevision },
+    });
+    expect(grpPicker.toast.type).toBe("error");
+
+    // 切换到 a2：a1 的未处理请求卡置过期，旧 token 点不动
+    await fx.session.handleCardAction(
+      await selectAction(
+        fx,
+        { messageId: st.binding!.pickerMessageId!, revision: st.binding!.pickerRevision },
+        "a2",
+      ),
+    );
+    await vi.waitFor(() => expect(fx.session.currentScope()?.agentId).toBe("a2"));
+    await vi.waitFor(() =>
+      expect(
+        fx.feishu.updates.some(
+          (u) =>
+            u.messageId === messageId &&
+            (u.card as { outcome?: string }).outcome === "expired",
+        ),
+      ).toBe(true),
+    );
+
+    const afterSwitch = await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
+    expect(afterSwitch.toast.content).toContain("过期");
+  });
+
+  it("treats open pending requests as busy: queues text, holds queue flush until resolved, and keeps native interrupt", async () => {
+    const fx = await boundAgent("a1");
+    // 轮次本身空闲，但有一个待处理审批（如 Codex plan approval / async question）
+    const { card, messageId } = await emitRequest(fx, perm, "Codex");
+    expect(fx.session.liveReplies.isTurnActive(fx.session.currentScope())).toBe(false);
+
+    // queue 模式下应当排队，而不是直接发送导致 daemon clearPendingPermissions
+    await fx.session.handleText(text({ messageId: "m-q-perm", text: "审批后执行这一句" }));
+    expect(fx.paseo.sends).toHaveLength(0);
+    expect(fx.feishu.texts.at(-1)?.text).toContain("已排队");
+
+    // flushQueue 在仍有未处理请求时不得出队
+    fx.session.flushQueue("a1");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fx.paseo.sends).toHaveLength(0);
+
+    // interrupt 模式下仍用 Paseo 原生 activeTurnBehavior: "interrupt"
+    await fx.session.handleText(text({ messageId: "m-beh-int", text: "/behavior interrupt" }));
+    await fx.session.handleText(text({ messageId: "m-int-now", text: "立即打断" }));
+    expect(fx.paseo.sends).toEqual([{ agentId: "a1", text: "立即打断", behavior: "interrupt" }]);
+
+    // 处理完最后一个待处理请求后，自动推进排队消息（无需等下一轮 turn_ended）
+    fx.paseo.sends.length = 0;
+    await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: permActionToken(card, "allow") },
+    });
+    await vi.waitFor(() => expect(fx.paseo.sends).toHaveLength(1));
+    expect(fx.paseo.sends[0]).toMatchObject({ agentId: "a1", text: "审批后执行这一句" });
+  });
+
+  it("agent.archived expires open request cards, clears & reports all queued messages, and preserves binding", async () => {
+    const fx = await boundAgent("a1");
+    const { messageId } = await emitRequest(fx, perm, "ArchivedAgent");
+
+    await fx.session.handleText(text({ messageId: "qa1", text: "排队第一条" }));
+    await fx.session.handleText(text({ messageId: "qa2", text: "排队第二条" }));
+    expect(fx.paseo.sends).toHaveLength(0);
+
+    await fx.session.onAgentArchived(fx.session.currentScope()!, "ArchivedAgent");
+    await vi.waitFor(() =>
+      expect(
+        fx.feishu.updates.some(
+          (u) => u.messageId === messageId && (u.card as { outcome?: string }).outcome === "expired",
+        ),
+      ).toBe(true),
+    );
+    await vi.waitFor(() => expect(fx.feishu.texts.map((t) => t.text).join("\n")).toContain("排队第二条"));
+
+    const allTexts = fx.feishu.texts.map((t) => t.text).join("\n");
+    expect(allTexts).toContain("已归档");
+    expect(allTexts).toContain("排队第一条");
+    expect(allTexts).toContain("排队第二条");
+
+    // 队列已清空并落盘，但不自动解绑
+    const st = await createFileStore(fx.storePath).load();
+    expect(st.queue["a1"]).toBeUndefined();
+    expect(st.binding?.agentId).toBe("a1");
+  });
 });
 
 describe("session: persistence + lifecycle (A12)", () => {

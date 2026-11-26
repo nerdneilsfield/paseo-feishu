@@ -2,8 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createLiveReplies } from "../server/live-replies.js";
 import { createCardBuilders } from "../server/cards.js";
 import { registerNotifications } from "../server/notifications.js";
+import { createSession } from "../server/session.js";
+import { emptyState } from "../server/contracts.js";
+import { fakeShell } from "./fake-shell.js";
 import type {
+  AgentSummary,
   NotificationDeps,
+  PaseoPort,
   SessionController,
   TimelineEvent,
 } from "../server/contracts.js";
@@ -57,6 +62,9 @@ function setup() {
       decided.set(requestId, decision);
       return true;
     }),
+    onPermissionRequested: vi.fn(async () => {}),
+    onPermissionResolved: vi.fn(async () => {}),
+    onAgentArchived: vi.fn(async () => {}),
   };
   const feishu = {
     sendText: vi.fn(async () => {}),
@@ -253,23 +261,59 @@ describe("registerNotifications", () => {
     expect(t.feishu.sendText).toHaveBeenLastCalledWith("chat-1", "Relay · 已完成");
   });
 
-  it("permission_resolved 重复到达只处理一次", async () => {
+  it("permission_requested / permission_resolved / archived 将当前绑定事件委派给 session", async () => {
     const t = setup();
     await t.emit("agent.permission_requested", { agent, request: permRequest });
-    expect(t.cards.permission).toHaveBeenCalledTimes(1);
-    await t.emit("agent.permission_resolved", { agent, requestId: "req-1", resolution: { behavior: "allow" } });
-    await t.emit("agent.permission_resolved", { agent, requestId: "req-1", resolution: { behavior: "allow" } });
-    expect(t.feishu.updateCard).toHaveBeenCalledTimes(1);
+    expect(t.session.onPermissionRequested).toHaveBeenCalledWith(
+      t.session.currentScope(),
+      "Relay",
+      expect.objectContaining({ requestId: "req-1", kind: "tool", mappable: true }),
+    );
+
+    await t.emit("agent.permission_resolved", {
+      agent,
+      requestId: "req-1",
+      resolution: { behavior: "allow" },
+    });
+    expect(t.session.onPermissionResolved).toHaveBeenCalledWith(
+      t.session.currentScope(),
+      "Relay",
+      "req-1",
+    );
+
+    await t.emit("agent.archived", { agent, archivedAt: "2026-01-01" });
+    expect(t.session.onAgentArchived).toHaveBeenCalledWith(t.session.currentScope(), "Relay");
   });
 
-  it("不可映射的权限请求发 notice 而非审批卡", async () => {
+  it("question / plan / other 请求均按协议映射并传给 session.onPermissionRequested", async () => {
     const t = setup();
     await t.emit("agent.permission_requested", {
       agent,
-      request: { ...permRequest, id: "req-2", kind: "question", actions: undefined },
+      request: {
+        ...permRequest,
+        id: "req-q",
+        kind: "question",
+        actions: undefined,
+        input: {
+          questions: [{ question: "Which?", header: "H", options: [{ label: "A" }] }],
+        },
+      },
     });
-    expect(t.cards.permission).not.toHaveBeenCalled();
-    expect(t.cards.notice).toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringContaining("需要回答") }));
+    expect(t.session.onPermissionRequested).toHaveBeenLastCalledWith(
+      t.session.currentScope(),
+      "Relay",
+      expect.objectContaining({ requestId: "req-q", kind: "question", mappable: true }),
+    );
+
+    await t.emit("agent.permission_requested", {
+      agent,
+      request: { ...permRequest, id: "req-bad-other", kind: "other", actions: undefined },
+    });
+    expect(t.session.onPermissionRequested).toHaveBeenLastCalledWith(
+      t.session.currentScope(),
+      "Relay",
+      expect.objectContaining({ requestId: "req-bad-other", kind: "other", mappable: false }),
+    );
   });
 
   it("hook 在 feishu 挂起时仍立刻返回", async () => {
@@ -290,7 +334,7 @@ describe("registerNotifications", () => {
   it("archived 发 notice 且不调 session 的清除", async () => {
     const t = setup();
     await t.emit("agent.archived", { agent, archivedAt: "2026-01-01" });
-    expect(t.feishu.sendText).toHaveBeenLastCalledWith("chat-1", expect.stringContaining("已归档"));
+    expect(t.session.onAgentArchived).toHaveBeenCalledWith(t.session.currentScope(), "Relay");
   });
 
   it("逆序取最后一段助手文本", async () => {
@@ -388,4 +432,147 @@ it("a throwing handler still answers instead of going silent", async () => {
   await t.emit("agent.turn_ended", turnEvent({ kind: "completed" }, []));
   // 卡片挂了也要有文字回执；绝不能什么都不发。
   expect(t.feishu.sendText).toHaveBeenCalled();
+});
+
+describe("notifications + real session permission/archive integration", () => {
+  it("handles permission_resolved arriving mid-sendCard, duplicate resolved, and unmappable notice", async () => {
+    const handlers = new Map<string, Handler>();
+    const server = {
+      on: (name: string, handler: Handler) => {
+        handlers.set(name, handler);
+        return () => handlers.delete(name);
+      },
+    };
+    const state = emptyState();
+    state.binding = {
+      chatId: "chat-1",
+      openId: "owner",
+      agentId: "agent-1",
+      bindingRevision: 1,
+      pickerMessageId: null,
+      pickerRevision: 0,
+      pickerWorkspaceId: null,
+    };
+    let resolveCardSend!: (id: string) => void;
+    let sendCount = 0;
+    const feishu = {
+      sendText: vi.fn(async (_chatId: string, _text: string) => {}),
+      sendCard: vi.fn((_chatId: string, _card: unknown) => {
+        sendCount += 1;
+        if (sendCount === 1) {
+          return new Promise<string>((r) => {
+            resolveCardSend = r;
+          });
+        }
+        return Promise.resolve(`msg-${sendCount}`);
+      }),
+      updateCard: vi.fn(async (_messageId: string, _card: unknown) => {}),
+    };
+    const paseo: PaseoPort = {
+      isReady: () => true,
+      readStatus: vi.fn(),
+      listAgents: vi.fn(async () => []),
+      listWorkspaces: vi.fn(async () => []),
+      subscribeTimeline: () =>
+        Object.assign(() => {}, { ready: Promise.resolve(), subscriptionId: null, release: async () => {} }),
+      readTimeline: async () => ({
+        requestId: "r",
+        agentId: "agent-1",
+        agent: null,
+        direction: "tail",
+        projection: "projected",
+        epoch: "e1",
+        reset: false,
+        staleCursor: false,
+        gap: false,
+        window: { minSeq: 1, maxSeq: 1, nextSeq: 1 },
+        startCursor: null,
+        endCursor: null,
+        hasOlder: false,
+        hasNewer: false,
+        entries: [],
+        error: null,
+      }),
+      refreshAgent: async () => ({
+        id: "agent-1",
+        title: "Relay",
+        provider: "codex",
+        cwdLabel: "proj",
+        status: "idle",
+        archived: false,
+        lastActivityAt: 0,
+        pendingCount: 0,
+        workspaceId: null,
+      } satisfies AgentSummary),
+      send: vi.fn(async () => ({ ok: true as const })),
+      respondToPermission: vi.fn(async () => ({ ok: true as const })),
+      close: vi.fn(async () => {}),
+    };
+    const cards = createCardBuilders();
+    const session = await createSession({
+      ownerOpenId: "owner",
+      store: { load: async () => state, save: async () => {} },
+      paseo,
+      feishu,
+      cards,
+      shell: fakeShell(),
+      defaultCwd: "/tmp",
+    });
+    registerNotifications(server as never, {
+      session: () => session,
+      feishu,
+      cards,
+    });
+
+    // 1. 权限卡建卡尚在途中，外部已抢先 resolved -> 等建卡拿到 messageId 后必须补一次 updateCard 置为已处理
+    await handlers.get("agent.permission_requested")!({ agent, request: permRequest } as never);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(feishu.sendCard).toHaveBeenCalledTimes(1);
+    await handlers.get("agent.permission_resolved")!({
+      agent,
+      requestId: "req-1",
+      resolution: { behavior: "allow" },
+    } as never);
+    await handlers.get("agent.permission_resolved")!({
+      agent,
+      requestId: "req-1",
+      resolution: { behavior: "allow" },
+    } as never);
+    expect(feishu.updateCard).not.toHaveBeenCalled();
+
+    resolveCardSend("msg-perm-1");
+    await vi.waitFor(() => expect(feishu.updateCard).toHaveBeenCalledTimes(1));
+    expect(feishu.updateCard).toHaveBeenCalledWith(
+      "msg-perm-1",
+      expect.objectContaining({
+        body: expect.objectContaining({
+          elements: expect.arrayContaining([
+            expect.objectContaining({ content: expect.stringContaining("已在 Paseo 处理") }),
+          ]),
+        }),
+      }),
+    );
+
+    // 2. 不可映射的 other（无 actions）降级发送只读 notice 卡
+    await handlers.get("agent.permission_requested")!({
+      agent,
+      request: { ...permRequest, id: "req-other", kind: "other", actions: undefined },
+    } as never);
+    await vi.waitFor(() => expect(feishu.sendCard).toHaveBeenCalledTimes(2));
+    expect(JSON.stringify(feishu.sendCard.mock.calls[1]![1])).toContain("请回 Paseo 处理");
+
+    // 3. 发送排队消息后再触发 agent.archived -> req-other 卡片置过期、清空队列并汇报被丢弃消息
+    await session.handleText({ messageId: "m-q-arch", chatId: "chat-1", text: "被归档前排队的任务" });
+    await handlers.get("agent.archived")!({ agent, archivedAt: "2026-01-01" } as never);
+    await vi.waitFor(() =>
+      expect(
+        feishu.updateCard.mock.calls.some(([id, card]) => id === "msg-2" && JSON.stringify(card).includes("已过期")),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(feishu.sendText.mock.calls.map(([, txt]) => txt).join("\n")).toContain("被归档前排队的任务"),
+    );
+
+    await session.close();
+  });
 });

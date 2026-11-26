@@ -20,9 +20,6 @@ const OVERVIEW_IDLE_LIMIT = 8;
 /** 总览里的标题上限：一行同时要有状态、provider、目录和时间。 */
 const OVERVIEW_TITLE_LIMIT = 28;
 
-/** 审批卡按钮的去重 salt：同一请求重发新卡时按钮 value 不同，不撞 SDK 去重键。 */
-let approvalSeq = 0;
-
 const STATUS_TEXT: Record<AgentStatus, string> = {
   running: "运行中",
   idle: "空闲",
@@ -532,49 +529,26 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
             : "Paseo · 审批请求";
 
       const actionButtons: Array<Record<string, unknown>> = [];
-      if (actions && actions.length > 0) {
-        const hasExplicitPrimaryAllow = actions.some(
-          (a) => a.action.behavior === "allow" && a.action.variant === "primary",
-        );
-        const firstAllowIndex = actions.findIndex((a) => a.action.behavior === "allow");
-        actions.forEach((item, index) => {
-          // 拒绝是安全退出，不用红色 danger 或主按钮强调；强调留给执行动作。
-          const isPrimary =
-            item.action.behavior === "allow" &&
-            (hasExplicitPrimaryAllow
-              ? item.action.variant === "primary"
-              : index === firstAllowIndex);
-          // t 放最前面：确保短 token 落在 @larksuite/channel 128 字符去重键前缀内。
-          actionButtons.push(
-            button(
-              truncateLabel(item.action.label, 40),
-              { t: item.token, action: "permission_action" },
-              isPrimary ? "primary" : "default",
-            ),
-          );
-        });
-      } else {
-        approvalSeq += 1;
-        const cardRevision = approvalSeq;
+      const hasExplicitPrimaryAllow = actions.some(
+        (a) => a.action.behavior === "allow" && a.action.variant === "primary",
+      );
+      const firstAllowIndex = actions.findIndex((a) => a.action.behavior === "allow");
+      actions.forEach((item, index) => {
+        // 拒绝是安全退出，不用红色 danger 或主按钮强调；强调留给执行动作。
+        const isPrimary =
+          item.action.behavior === "allow" &&
+          (hasExplicitPrimaryAllow
+            ? item.action.variant === "primary"
+            : index === firstAllowIndex);
+        // t 放最前面：确保短 token 落在 @larksuite/channel 128 字符去重键前缀内。
         actionButtons.push(
           button(
-            "允许本次",
-            {
-              action: "approve_permission",
-              requestId: permission.requestId,
-              agentId: permission.agentId,
-              cardRevision,
-            },
-            "primary",
+            truncateLabel(item.action.label, 40),
+            { t: item.token, action: "permission_action" },
+            isPrimary ? "primary" : "default",
           ),
-          button("拒绝", {
-            action: "deny_permission",
-            requestId: permission.requestId,
-            agentId: permission.agentId,
-            cardRevision,
-          }),
         );
-      }
+      });
 
       const elements: Array<Record<string, unknown>> = [
         md(`**${displayTitle(agentTitle, "当前会话")}**`),

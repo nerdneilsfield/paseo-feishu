@@ -40,6 +40,7 @@ export function createLiveReplies(deps: {
   let lastWrite = -Infinity;
   let turn: Turn | null = null;
   let epoch: string | null = null;
+  let snapshotPendingIds = new Set<string>();
   let waiters: Array<(ok: boolean) => void> = [];
   const waiterTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -190,6 +191,9 @@ export function createLiveReplies(deps: {
         return;
       }
       epoch = page.epoch;
+      // 无条件更新待处理请求集合：即使回合已空闲（如 Codex plan approval / async question），
+      // 只要仍有未处理请求，队列和消息发送就必须判忙。
+      snapshotPendingIds = new Set((page.agent?.pendingPermissions ?? []).map((p) => p.id));
       const activeId = page.agent?.activeTurn?.turnId;
       const id = activeId ?? turn?.id ?? null;
       if (id && (!turn || turn.id !== id)) {
@@ -209,7 +213,7 @@ export function createLiveReplies(deps: {
         const lastActive = entries.at(-1)?.item;
         const toolRunning = lastActive?.type === "tool_call" && lastActive.status !== "completed";
         const phase = pending?.length
-          ? pending.some(p => p.kind === "question") ? "等待回答（请回 Paseo）" : "等待授权"
+          ? pending.some(p => p.kind === "question") ? "等待回答" : "等待授权"
           : toolRunning ? "正在使用工具" : "处理中";
         turn.view = { ...turn.view, phase, title: page.agent?.title ?? turn.view.title, text: excerpt(text, 12000), incomplete };
         paint(turn, s, v);
@@ -263,7 +267,10 @@ export function createLiveReplies(deps: {
           turn = newTurn(e.turnId ?? null);
         }
       }
-      if (turn && !turn.sealed && e.type === "permission_resolved") turn.view.phase = "处理中";
+      if (e.type === "permission_resolved") {
+        snapshotPendingIds.delete(e.requestId);
+        if (turn && !turn.sealed) turn.view.phase = "处理中";
+      }
       if (turn && !turn.sealed && e.type === "timeline" && e.item.type === "tool_call") turn.view.phase = "正在使用工具";
       // 工具之后的正文说明工具已经产出结果，阶段该回到“处理中”。
       if (turn && !turn.sealed && e.type === "timeline" && e.item.type === "assistant_message") turn.view.phase = "处理中";
@@ -309,6 +316,7 @@ export function createLiveReplies(deps: {
     scope = next;
     turn = null;
     epoch = null;
+    snapshotPendingIds.clear();
     established = ready = failed = dirty = false;
     lastRead = lastWrite = -Infinity;
     if (next && paseo.isReady()) startObservation(next);
@@ -379,9 +387,16 @@ export function createLiveReplies(deps: {
       if (!s || !scope || scope.generation !== s.generation || scope.agentId !== s.agentId) return false;
       return turn !== null && !turn.sealed;
     },
+    hasPendingPermissions(s) {
+      if (!s || !scope || scope.generation !== s.generation || scope.agentId !== s.agentId) return false;
+      return snapshotPendingIds.size > 0;
+    },
+    resolvePendingPermission(requestId: string) {
+      snapshotPendingIds.delete(requestId);
+    },
     waiting(s, question) {
       if (!scope || !deps.isCurrent(s) || !turn || turn.sealed) return;
-      turn.view.phase = question ? "等待回答（请回 Paseo）" : "等待授权";
+      turn.view.phase = question ? "等待回答" : "等待授权";
       turn.view.updatedAt = now();
       dirty = true;
       schedule();

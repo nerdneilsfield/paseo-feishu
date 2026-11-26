@@ -34,6 +34,10 @@ export interface LiveReplies {
   seal(scope: BindingScope, turnId: string | null): LiveFinish | null;
   /** 该 scope 下是否还有未封口的轮次：决定新消息是排队还是直接发。 */
   isTurnActive(scope: BindingScope | null): boolean;
+  /** 该 scope 最近快照或事件显示是否还有待处理的审批/提问请求。 */
+  hasPendingPermissions(scope: BindingScope | null): boolean;
+  /** 本地已受理/外部已处理某个请求时，从快照待处理缓存移除，避免阻塞后续出队。 */
+  resolvePendingPermission(requestId: string): void;
   waiting(scope: BindingScope, question: boolean): void;
   close(): void;
 }
@@ -77,8 +81,11 @@ export interface PersistedState {
   deliveries: Record<string, { state: DeliveryState; at: number }>;
   /** 已发送过通知的幂等键；有上限。 */
   notified: NotifiedMarker[];
-  /** 已处理过的审批 requestId → 终态；有上限。 */
-  decidedPermissions: Record<string, { decision: "allow" | "deny" | "resolved_elsewhere"; at: number }>;
+  /** 已处理过的审批/提问 requestId → 终态；有上限。 */
+  decidedPermissions: Record<
+    string,
+    { decision: "allow" | "deny" | "answered" | "resolved_elsewhere"; at: number }
+  >;
   /**
    * 排队等本轮结束后再发的消息，按 agentId 分组、先进先出。
    * 上游协议没有“队列”这个概念，所以队列由本插件管理并持久化。
@@ -402,7 +409,7 @@ export interface CardBuilders {
   permission(input: {
     permission: PendingPermission;
     agentTitle: string;
-    actions?: Array<{ action: PermissionAction; token: string }>;
+    actions: Array<{ action: PermissionAction; token: string }>;
   }): FeishuCard;
   question(input: {
     permission: PendingPermission;
@@ -421,7 +428,6 @@ export interface CardBuilders {
 }
 
 // ───────── 卡片动作（channel.ts 解析后交给 session.ts）─────────
-// value 里的 agentId / requestId / revision 只是待校验的指示，不是信任凭据。
 
 export type CardAction =
   | { action: "navigate"; destination: "sessions" | "status" | "overview" | "history" | "help" | "commands" }
@@ -436,9 +442,7 @@ export type CardAction =
   | { action: "permission_action"; t: string }
   | { action: "question_option"; t: string }
   | { action: "question_submit"; t: string }
-  | { action: "question_dismiss"; t: string }
-  | { action: "approve_permission"; agentId: string; requestId: string; cardRevision?: number }
-  | { action: "deny_permission"; agentId: string; requestId: string; cardRevision?: number };
+  | { action: "question_dismiss"; t: string };
 
 /** channel 已完成鉴权、私聊及消息类型校验。 */
 export interface IncomingText {
@@ -472,6 +476,16 @@ export interface SessionController {
   resumeObservation(): void;
   /** 轮次结束时推进队列：一次只发一条，发不出去就留在队首。 */
   flushQueue(agentId: string): void;
+  /** daemon 推送待处理权限/提问请求时建卡并记忙碌。 */
+  onPermissionRequested(
+    scope: BindingScope,
+    agentTitle: string,
+    permission: PendingPermission,
+  ): Promise<void>;
+  /** 外部（桌面端/CLI）已处理请求时，把对应请求卡置为已在 Paseo 处理。 */
+  onPermissionResolved(scope: BindingScope, agentTitle: string, requestId: string): Promise<void>;
+  /** 绑定的会话被归档时：置过期所有开放请求卡，清空并告知排队消息（不解绑）。 */
+  onAgentArchived(scope: BindingScope, agentTitle: string): Promise<void>;
   currentScope(): BindingScope | null;
   isCurrentScope(scope: BindingScope): boolean;
   /** 通知/审批幂等记录。返回 true 表示首次（应当发送），false 表示已处理过。 */
@@ -481,7 +495,7 @@ export interface SessionController {
    */
   markPermissionDecided(
     requestId: string,
-    decision: "allow" | "deny" | "resolved_elsewhere",
+    decision: "allow" | "deny" | "answered" | "resolved_elsewhere",
     origin?: "local" | "external",
   ): Promise<boolean>;
   /** 停止接收新事务并等待在途写盘完成。 */

@@ -67,9 +67,21 @@ function makeFakeSdk(): FakeSdk {
 
 function makeSession(over: Partial<SessionController> = {}): SessionController {
   return {
-    liveReplies: { bind() {}, ensureReady: async () => true, seal: () => null, isTurnActive: () => false, waiting() {}, close() {} },
+    liveReplies: {
+      bind() {},
+      ensureReady: async () => true,
+      seal: () => null,
+      isTurnActive: () => false,
+      hasPendingPermissions: () => false,
+      resolvePendingPermission() {},
+      waiting() {},
+      close() {},
+    },
     handleText: vi.fn().mockResolvedValue(undefined),
     handleCardAction: vi.fn().mockResolvedValue({ toast: { type: "success", content: "ok" } }),
+    onPermissionRequested: vi.fn().mockResolvedValue(undefined),
+    onPermissionResolved: vi.fn().mockResolvedValue(undefined),
+    onAgentArchived: vi.fn().mockResolvedValue(undefined),
     resumeObservation() {},
     flushQueue() {},
     currentScope: () => null,
@@ -377,7 +389,8 @@ describe("cardAction 监听", () => {
       null,
       { action: "select_agent" },
       { action: "nope", pickerRevision: 1 },
-      { action: "approve_permission", agentId: "a", requestId: "" },
+      { action: "approve_permission", agentId: "a", requestId: "req-1" },
+      { action: "deny_permission", agentId: "a", requestId: "req-1" },
       { action: "page_agents", page: "x", pickerRevision: 1 },
     ]) {
       const res = (await fake.handlers["cardAction"]?.(cardEvt(bad))) as {

@@ -199,6 +199,57 @@ describe("live replies lifecycle", () => {
     expect(t.read).toHaveBeenCalledTimes(1);
     t.offline(); expect(await t.live.ensureReady(t.scope)).toBe(false);
   });
+
+  it("tracks hasPendingPermissions across idle snapshots, permission_resolved events, and rebind", async () => {
+    const idleWithPlan = page("", {
+      agent: {
+        title: "Codex",
+        status: "idle",
+        pendingPermissions: [{ id: "plan-1", kind: "plan" }],
+      } as unknown as TimelinePage["agent"],
+    });
+    const t = setup(idleWithPlan);
+    expect(t.live.hasPendingPermissions(t.scope)).toBe(false);
+    t.established.resolve();
+    await flush();
+    expect(t.live.hasPendingPermissions(t.scope)).toBe(true);
+    expect(t.live.isTurnActive(t.scope)).toBe(false);
+
+    // permission_resolved 到达后立刻清掉对应的待处理记录
+    t.event({
+      type: "permission_resolved",
+      provider: "codex",
+      requestId: "plan-1",
+      resolution: { behavior: "allow" },
+    } as unknown as TimelineEvent["event"]);
+    expect(t.live.hasPendingPermissions(t.scope)).toBe(false);
+
+    // snapshots 带 question 类 pendingPermissions 时，阶段显示“等待回答”而不是“请回 Paseo”
+    const waitingQPage = page("准备提问", {
+      agent: {
+        title: "会话",
+        status: "running",
+        activeTurn: { turnId: "t" },
+        pendingPermissions: [{ id: "q-1", kind: "question" }],
+      } as unknown as TimelinePage["agent"],
+    });
+    const running = setup(waitingQPage);
+    running.established.resolve();
+    await flush();
+    running.live.waiting(running.scope, true);
+    await vi.advanceTimersByTimeAsync(1500);
+    const cardStr = JSON.stringify(
+      running.feishu.updateCard.mock.calls.at(-1) ?? running.feishu.sendCard.mock.calls.at(-1),
+    );
+    expect(cardStr).toContain("等待回答");
+    expect(cardStr).not.toContain("请回 Paseo");
+    running.live.close();
+
+    // 切绑后旧 scope 返回 false
+    t.bindAgent("b");
+    expect(t.live.hasPendingPermissions(t.scope)).toBe(false);
+    t.live.close();
+  });
 });
 
 

@@ -41,6 +41,7 @@ describe("createFileStore", () => {
       pickerWorkspaceId: "w1",
     };
     s.deliveries["m1"] = { state: "accepted", at: 7 };
+    s.decidedPermissions["q1"] = { decision: "answered", at: 9 };
     await store.save(s);
     expect(await store.load()).toEqual(s);
   });

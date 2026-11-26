@@ -61,16 +61,6 @@ const cardActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("question_option"), t: TOKEN_SCHEMA }),
   z.object({ action: z.literal("question_submit"), t: TOKEN_SCHEMA }),
   z.object({ action: z.literal("question_dismiss"), t: TOKEN_SCHEMA }),
-  z.object({
-    action: z.literal("approve_permission"),
-    agentId: z.string().min(1),
-    requestId: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal("deny_permission"),
-    agentId: z.string().min(1),
-    requestId: z.string().min(1),
-  }),
 ]);
 
 export function createFeishuChannel(

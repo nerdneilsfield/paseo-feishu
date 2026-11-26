@@ -6,18 +6,18 @@
 
 # paseo-feishu
 
-Continue your existing [Paseo](https://github.com/getpaseo/paseo) agent sessions from a Feishu/Lark private chat. Pick a session, send it messages, get a notification when a turn ends, and approve or deny permission requests from your phone.
+Continue your existing [Paseo](https://github.com/getpaseo/paseo) agent sessions from a Feishu/Lark private chat. Pick a session, send it messages, get a notification when a turn ends, and respond to permission, plan, mode, and question prompts from your phone.
 
 paseo-feishu is a server plugin that runs inside your own Paseo daemon. It does not create agents, run a separate gateway, or need a public URL.
 
-> **Status:** experimental. Feishu private-chat messaging, session navigation, live reply cards, and completion notifications have been exercised with a real bot. Mobile card layout has been checked on a phone. Lark international and every permission flow have not been verified end to end.
+> **Status:** experimental. Feishu private-chat messaging, session navigation, live reply cards, and completion notifications have been exercised with a real bot. Mobile card layout has been checked on a phone. Lark international, Card 2.0 `form` question callbacks, and real-daemon permission/plan/question hooks have not been verified end to end.
 
 ## Highlights
 
 - Selects an existing agent from a card, then forwards your text messages to that same agent session.
 - Updates a reply card while the agent works, then sends a short notification when the turn completes, fails, or is canceled.
-- Handles `/help`, `/status`, `/sessions`, and `/history` locally, with paged history excerpts and mobile-friendly navigation.
-- Shows allow/deny buttons for tool permission requests. Requests that cannot be expressed as allow or deny are flagged, and you handle them in Paseo.
+- Handles `/help`, `/overview`, `/status`, `/behavior`, `/queue`, `/shell`, `/sessions`, and `/history` locally, with paged history excerpts and mobile-friendly navigation.
+- Handles all five Paseo permission/question kinds with interactive cards: `tool` (including default allow/deny and 3+ actions), `plan` (with plan excerpt), `mode`, `question` (single-select buttons, inline custom answer form, or Card 2.0 `form` for multi-select, free text, and multi-question prompts), and `other` with actions (unmappable requests fall back to a notice card).
 - Accepts messages and card clicks from exactly one Feishu/Lark user, in a private chat only.
 - Works with both Feishu (China) and Lark (international) through one setting.
 

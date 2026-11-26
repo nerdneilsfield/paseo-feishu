@@ -110,11 +110,35 @@ describe("schema 2.0", () => {
         kind: "tool",
         title: "t",
         summary: "s",
+        actions: [
+          { id: "allow", label: "允许", behavior: "allow", variant: "primary" },
+          { id: "deny", label: "拒绝", behavior: "deny" },
+        ],
         mappable: true,
       },
       agentTitle: "会话",
+      actions: [
+        { action: { id: "allow", label: "允许", behavior: "allow", variant: "primary" }, token: "0000000000000001" },
+        { action: { id: "deny", label: "拒绝", behavior: "deny" }, token: "0000000000000002" },
+      ],
     });
     expect(perm["schema"]).toBe("2.0");
+
+    const questionCard = builders.question({
+      permission: {
+        requestId: "q1",
+        agentId: "a1",
+        kind: "question",
+        title: "q",
+        summary: "q",
+        questions: [{ question: "Pick?", header: "Pick", options: [{ label: "A" }], multiSelect: false, allowOther: false, allowEmpty: false }],
+        mappable: true,
+      },
+      agentTitle: "会话",
+      optionTokens: ["0000000000000003"],
+      dismissToken: "0000000000000004",
+    });
+    expect(questionCard["schema"]).toBe("2.0");
 
     const resolved = builders.permissionResolved({ agentTitle: "会话", outcome: "allow" });
     expect(resolved["schema"]).toBe("2.0");

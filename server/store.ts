@@ -60,7 +60,7 @@ const stateSchema = z.object({
   decidedPermissions: z.record(
     z.string(),
     z.object({
-      decision: z.enum(["allow", "deny", "resolved_elsewhere"]),
+      decision: z.enum(["allow", "deny", "answered", "resolved_elsewhere"]),
       at: z.number(),
     }),
   ),

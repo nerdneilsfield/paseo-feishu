@@ -148,7 +148,7 @@ See the [Pairlet menu configuration notes](https://github.com/heypandax/pairlet/
 - **Check the binding:** send `/status` for the session title, short directory and current state.
 - **Read history:** send `/history` for the latest ten user/assistant excerpts, then `/history more` for earlier messages. History positions last only until switching or plugin restart; use Paseo for full text.
 - **Refresh:** select **刷新** on the picker or **状态** on a navigation card.
-- **Approve or deny:** when the agent asks for permission, a "Paseo · 审批请求" card arrives. Select **允许** or **拒绝**. If you already handled the request in Paseo, the card says so and does nothing.
+- **Approve, review, or answer:** when the agent requests permission (tool approval, plan review, mode switch) or asks a question, a Feishu card arrives with action buttons, option buttons, or an inline Card 2.0 form. While any request is pending, the session counts as busy (in `queue` mode new text is queued until pending requests resolve). If you already handled the request in Paseo, the card updates to "已在 Paseo 处理".
 
 Only text messages are supported. Other message types get the reply "仅支持文本消息，其他类型暂不支持。"
 

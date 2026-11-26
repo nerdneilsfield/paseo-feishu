@@ -87,8 +87,9 @@ After a message is sent to the agent, the bot replies with one of four results:
 | Commands | Paseo · 命令说明 | The command list, plus **帮助** (help) and the other local navigation buttons. |
 | Status | Paseo · 状态 | **刷新** (refresh), **选择会话** (session picker), and local navigation. |
 | History | Paseo · 会话历史（摘录） | **更早** (earlier, when available), **回到最新** (latest), and local navigation. |
-| Approval request | Paseo · 审批请求 | **允许本次** (allow once) and **拒绝** (deny). |
-| Approval handled | Paseo · 审批已处理 | None. |
+| Approval / Plan / Mode | Paseo · 审批请求 / Paseo · 计划审阅 / Paseo · 模式切换 | Action buttons (synthesizes default allow/deny when omitted, or renders 3+ actions; plan cards include a truncated plan excerpt). |
+| Question | Paseo · 提问 | Single-select option buttons (plus inline custom-answer `form` when `allowOther` is true) + skip/cancel; multi-select, free text, or multi-question render a Card 2.0 `form` with submit + an external skip/cancel button. |
+| Handled / Expired | Paseo · 已处理 / Paseo · 请求已过期 | None. |
 
 Buttons use at most two equal-width columns per row. A single button fills its row, with the native centered label. Deny is a plain button, not a red one: declining is the safe exit, so emphasis stays on the action that actually runs something. Local navigation never points back at the card it is on: the current-session card has no **状态** (status) button, and the commands card returns to the help card with **帮助**.
 
@@ -100,7 +101,7 @@ The second level offers **返回 workspace** (back to workspaces). Refresh stays
 
 The reply card leads with the session title and the assistant text, and closes with the last-event time. Header colour marks only states that need you: 处理中 and 正在使用工具 (working) are blue, 等待授权 and 等待回答 (needs approval or an answer) are orange, 已完成 is green, 失败 is red, and 已取消 is grey. While a turn is running with no public assistant text yet, the body reads 等待公开进展… (waiting for visible progress); a finished turn with no text reads 暂无公开助手内容 (no public assistant content).
 
-The channel checks callback structure and identity once. Session actions check the current card and binding; history paging uses the latest history card’s message ID.
+The channel checks callback structure and identity once. Picker and permission/question cards check `chatId === binding.chatId` (rejecting cards forwarded into group chats), and approval/question callbacks authenticate against process-local 16-hex short tokens bound to the active session generation. History paging uses the latest history card's message ID.
 
 **Status card.** `/overview` answers "is Paseo healthy and what needs me" without touching the binding. It has three parts.
 
@@ -124,7 +125,7 @@ The card header turns orange when any part is degraded: unreadable daemon state,
 
 One message leaves the queue per turn: each queued message gets its own turn, and the agent is never flooded. A failed send stays at the head and is retried when the next turn ends; a user's text is never silently dropped. Each agent is capped at 20 queued messages; a full queue is refused with a message rather than growing without bound.
 
-The queue advances only after a turn ends and that turn's notification has passed deduplication — a repeated `turn_ended` must not advance the queue twice.
+Any open pending permission or question on the bound agent counts as busy even if no turn is currently active (such as Codex plan approvals or async questions): in `queue` mode new text is enqueued, and the queue never flushes while a pending request remains open (because sending normal text to the daemon sets `clearPendingPermissions: true`). When the last pending request settles and the turn is idle, the queue advances automatically. On turn end, the queue advances only after deduplicating `turn_ended`. `interrupt` uses Paseo's native `activeTurnBehavior: "interrupt"`.
 
 **Running commands on the host.** `/shell` spawns its own process from the plugin. It does not go through Paseo and produces no agent turn. It exists for updating a plugin, upgrading the system, or restarting Paseo — none of which should require picking a session first.
 
@@ -171,9 +172,9 @@ Notifications go only to the currently bound agent. With no bound session, the p
 | Event | Condition | What you receive |
 | --- | --- | --- |
 | An agent turn ends | The agent is currently bound and the turn has an ID | The current turn updates its reply card and sends a short notification; a late older turn sends a separate text result. |
-| An agent requests permission | The agent is the bound agent | An approval card, or a notice card that says to handle the request in Paseo. |
-| A permission request is resolved elsewhere | An approval card for it exists in the chat | The approval card changes to "已在 Paseo 处理" (handled in Paseo). |
-| An agent is archived | The agent is the bound agent | A text message that the binding is no longer usable and you must select a session again. |
+| An agent requests permission or asks a question | The agent is the bound agent | An interactive approval/plan/mode/question card, or a notice card telling you to handle it in Paseo. |
+| A permission request is resolved elsewhere | A card for it exists (or is being sent) | The card updates to "已在 Paseo 处理" (handled in Paseo), including immediately after an in-flight `sendCard` resolves. |
+| An agent is archived | The agent is the bound agent | Open request cards are marked expired, any queued messages are cleared and listed to the user, and a text notice reports the binding is unavailable (without auto-unbinding). |
 
 `<title>` is the agent's title. If the agent has none, it is the first 8 characters of the agent ID.
 
@@ -181,22 +182,28 @@ Notifications go only to the currently bound agent. With no bound session, the p
 
 The end-event payload no longer carries the conversation (Paseo 0.13 sends an empty `timeline`). The final answer is read back by `turnId` through `context.paseo.agents.ref(...).timeline.refetch`, paging backwards at most 10 pages of 100 entries. A turn longer than that yields only the tail of its answer. If the read fails, the notification is sent without body text.
 
-**Approval cards and notice cards.** The plugin builds an approval card with buttons only when the permission kind is a tool call and its actions are exactly one allow and one deny. Every other request gets a notice card that tells you to handle it in Paseo, with no buttons. Examples are free-text questions, plan reviews, mode changes, and requests with more than two actions.
+**Approval, question, and notice cards.** Requests map by Paseo `kind`:
+
+- `tool`, `mode`: renders all provided actions (including 3+ actions such as `Allow once` / `Allow always` / `Deny`), or default Allow/Deny buttons when `actions` is omitted.
+- `plan`: renders action buttons together with a safely truncated plan excerpt (up to 3,000 characters).
+- `question`: parses `input.questions` via a strict allowlist. Single-question single-select prompts render option buttons (plus an inline custom-text `form` when `allowOther` is set); multi-select, free-text (`options: []`), and multi-question prompts use a Card 2.0 `form` (`multi_select_static` / `select_static` / `input`), with an external cancel/skip button. On validation failure, the plugin returns a toast and rotates the card's short token via `updateCard` so retries are not swallowed by SDK deduplication.
+- `other` with valid `actions`: renders buttons; `other` without `actions` or malformed `question` payloads fall back to a read-only notice card pointing back to Paseo.
 
 **No retry.** If sending a notification fails, the plugin logs the failure and does not retry. It records each notification's idempotency key before sending, so the same turn of the same agent, or the same permission request, never notifies twice. The cost is that a notification whose sending failed is not resent.
 
-**Which approval cards get updated.** When a request is resolved elsewhere, the plugin can update only approval cards it sent during the current run, up to the most recent 500. After a restart, approval cards sent earlier are not updated. If you click a button on such a card, the plugin first asks Paseo whether the request is still pending. For a handled request it answers "该请求已处理" (request already handled) and submits nothing.
+**Card lifecycle & expiry.** Open request cards issued during the current run expire and revoke their tokens when resolved elsewhere ("已在 Paseo 处理"), when switching sessions ("会话已切换"), or when archived ("会话已归档"). If a state change happens while `sendCard` is still in flight, the plugin immediately sends `updateCard` once `messageId` arrives. After a restart, clicks on older request cards receive "卡片已过期".
 
-## Approvals
+## Approvals and questions
 
-When you click **允许本次** or **拒绝**, the plugin:
+When you click an action button, option button, or submit a Card 2.0 question form, the plugin:
 
-1. Checks the current agent and chat, then reads the pending request once and verifies its allow/deny actions.
-2. Submits the decision to Paseo.
-3. Queries Paseo again to confirm the request left the pending list.
-4. Updates the card to "已允许" (allowed) or "已拒绝" (denied).
+1. Checks that the card `chatId` matches the active binding and validates the short token and (for forms) submitted `formValue` fields (rotating the token via `updateCard` on validation error).
+2. Reads the agent's pending list once; if already absent, marks the request "resolved_elsewhere" and reports "该请求已处理".
+3. Submits the full `AgentPermissionResponse` (including `selectedActionId` or `updatedInput.answers` keyed by `q.header`).
+4. Polls `refresh()` with short backoff retries to confirm the request leaves `pendingPermissions` (handling async providers cleanly).
+5. Updates the card to its terminal state ("已允许", "已拒绝", or "已回答：…"), persists `decidedPermissions`, and advances the queue if the turn is idle and no pending requests remain.
 
-Repeated clicks on the same request submit it once. If step 3 finds the request still pending, the bot replies "审批未成功（failed）…" and does not submit again. A failed confirmation is not recorded as handled. Check in Paseo before deciding whether to retry.
+Repeated clicks on the same request submit once. If step 4 still sees the request pending after retries, the bot replies "审批未成功（failed）…" without recording it as decided, so you can verify in Paseo before retrying.
 
 ## State file
 
@@ -207,7 +214,7 @@ The default path is `~/.paseo/plugins-data/paseo-feishu/state.json`, with mode `
 | `binding` | The bound agent ID, chat ID, user open_id, binding revision, and the message ID of the picker card | 1 entry |
 | `deliveries` | Handled message IDs with a state: `claimed`, `accepted`, `rejected`, or `unknown` | Last 500 inserted |
 | `notified` | Idempotency keys of sent notifications | Last 500 inserted |
-| `decidedPermissions` | Handled permission request IDs with a result: `allow`, `deny`, or `resolved_elsewhere` | Last 500 inserted |
+| `decidedPermissions` | Handled permission/question request IDs with a result: `allow`, `deny`, `answered`, or `resolved_elsewhere` | Last 500 inserted |
 
 The file does not store conversation content, passwords, or the App Secret.
 
@@ -253,4 +260,4 @@ To investigate a missing reply, send `/status` in private chat, then rerun `pase
 - Failed notifications are not retried.
 - Deduplication and idempotency records keep the newest 500 entries each.
 - Dependency versions are not pinned. An upstream breaking change can make the plugin fail to load or run, and the plugin then needs an update.
-- Not yet verified against a real Feishu/Lark app: the long connection, card rendering and button callbacks, the 3-second callback limit, and real message delivery. Not yet verified on a real daemon: the `turn_ended` and permission hooks firing, sending a message to an agent, submitting an approval, and connecting with a password.
+- Not yet verified against a real Feishu/Lark app: the long connection, card rendering (including Card 2.0 `form` / `select_static` / `multi_select_static` / `input`), button/form callbacks, the 3-second callback limit, and real message delivery. Not yet verified on a real daemon: the `turn_ended`, permission/question, and archive hooks firing, sending a message to an agent, submitting approvals/answers, and connecting with a password.
