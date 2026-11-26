@@ -495,7 +495,12 @@ export interface SessionController {
     permission: PendingPermission,
   ): Promise<void>;
   /** 外部（桌面端/CLI）已处理请求时，把对应请求卡置为已在 Paseo 处理。 */
-  onPermissionResolved(scope: BindingScope, agentTitle: string, requestId: string): Promise<void>;
+  onPermissionResolved(
+    scope: BindingScope,
+    agentTitle: string,
+    requestId: string,
+    resolution?: AgentPermissionResponse,
+  ): Promise<void>;
   /** 绑定的会话被归档时：置过期所有开放请求卡，清空并告知排队消息（不解绑）。 */
   onAgentArchived(scope: BindingScope, agentTitle: string): Promise<void>;
   currentScope(): BindingScope | null;

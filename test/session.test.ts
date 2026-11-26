@@ -801,10 +801,88 @@ describe("session: permissions, questions, busy gating & archive (A07)", () => {
     });
   });
 
-  it("a failed respond releases the slot so the user can retry", async () => {
+  it("in-flight local allow does not mislabel card as allowed when desktop deny resolution arrives", async () => {
     const fx = await boundAgent();
     const { card, messageId } = await emitRequest(fx);
     const allowToken = permActionToken(card, "allow");
+    const updatesBefore = fx.feishu.updates.length;
+
+    let open!: () => void;
+    fx.paseo.respondGate = new Promise<void>((r) => void (open = r));
+    await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
+    await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
+
+    // 在途期间桌面端抢先拒绝：event.resolution 明确为 deny
+    await fx.session.onPermissionResolved(fx.session.currentScope()!, "会话A", "req-1", {
+      behavior: "deny",
+      message: "Denied on desktop",
+    });
+
+    // daemon 侧已无 req-1（refresh 看不到），适配器返回 ok: true
+    open();
+    await vi.waitFor(() => expect(fx.feishu.updates.length).toBeGreaterThan(updatesBefore));
+    const finalCard = fx.feishu.updates.at(-1)?.card as { outcome?: string };
+    expect(finalCard.outcome).toBe("resolved_elsewhere");
+    const st = await createFileStore(fx.storePath).load();
+    expect(st.decidedPermissions["req-1"]?.decision).toBe("resolved_elsewhere");
+  });
+
+  it.each(["failed_return", "throw"] as const)(
+    "in-flight respondToPermission %s settles request instead of resetting to open when permission_resolved arrived during flight",
+    async (mode) => {
+      const fx = await boundAgent();
+      const { card, messageId } = await emitRequest(fx);
+      const allowToken = permActionToken(card, "allow");
+      await fx.session.handleText(text({ messageId: "q-inflight-4b", text: "请求完成后继续" }));
+      expect(fx.paseo.sends).toHaveLength(0);
+
+      let open!: () => void;
+      fx.paseo.respondGate = new Promise<void>((r) => void (open = r));
+      if (mode === "throw") {
+        const origRespond = fx.paseo.respondToPermission.bind(fx.paseo);
+        fx.paseo.respondToPermission = async (aid, rid, resp) => {
+          await origRespond(aid, rid, resp);
+          throw new Error("refresh timeout after daemon already resolved");
+        };
+      } else {
+        fx.paseo.respondResult = { ok: false, reason: "failed" };
+      }
+
+      await fx.session.handleCardAction({
+        messageId,
+        chatId: CHAT,
+        action: { action: "permission_action", t: allowToken },
+      });
+      await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
+
+      await fx.session.onPermissionResolved(fx.session.currentScope()!, "会话A", "req-1", {
+        behavior: "allow",
+      });
+      open();
+
+      await vi.waitFor(async () => {
+        const st = await createFileStore(fx.storePath).load();
+        expect(st.decidedPermissions["req-1"]).toBeDefined();
+      });
+      // 不能卡在 open 永久判忙；延迟窗口确认空闲后应能出队
+      await vi.waitFor(() => expect(fx.paseo.sends).toHaveLength(1));
+      expect(fx.paseo.sends[0]?.text).toBe("请求完成后继续");
+      // 卡片应落终态 resolved_elsewhere 而非重刷 open 卡
+      const lastCard = fx.feishu.updates.at(-1)?.card as { kind?: string; outcome?: string };
+      expect(lastCard.kind).toBe("resolved");
+      expect(lastCard.outcome).toBe("resolved_elsewhere");
+    },
+  );
+
+  it("a failed respond releases the slot, rotates tokens, and allows retry with the new token", async () => {
+    const fx = await boundAgent();
+    const { card, messageId } = await emitRequest(fx);
+    const allowToken = permActionToken(card, "allow");
+    const updatesBefore = fx.feishu.updates.length;
 
     fx.paseo.respondResult = { ok: false, reason: "failed" };
     await fx.session.handleCardAction({
@@ -813,13 +891,24 @@ describe("session: permissions, questions, busy gating & archive (A07)", () => {
       action: { action: "permission_action", t: allowToken },
     });
     await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(1));
+    await vi.waitFor(() => expect(fx.feishu.updates.length).toBe(updatesBefore + 1));
     await vi.waitFor(() => expect(fx.feishu.texts.at(-1)?.text).toContain("审批未成功"));
+
+    const rotatedAllowToken = permActionToken(fx.feishu.updates.at(-1)!.card as Record<string, unknown>, "allow");
+    expect(rotatedAllowToken).not.toBe(allowToken);
+
+    const stale = await fx.session.handleCardAction({
+      messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowToken },
+    });
+    expect(stale.toast.content).toContain("请求已更新");
 
     fx.paseo.respondResult = { ok: true };
     const retry = await fx.session.handleCardAction({
       messageId,
       chatId: CHAT,
-      action: { action: "permission_action", t: allowToken },
+      action: { action: "permission_action", t: rotatedAllowToken },
     });
     expect(retry.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.paseo.responds).toHaveLength(2));

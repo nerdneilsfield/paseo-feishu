@@ -150,7 +150,7 @@ export function registerNotifications(server: PluginServerContext, deps: Notific
     const scope = session.currentScope();
     if (!scope || scope.agentId !== event.agent.id) return;
     const agentTitle = event.agent.title ?? event.agent.id.slice(0, 8);
-    await session.onPermissionResolved(scope, agentTitle, event.requestId);
+    await session.onPermissionResolved(scope, agentTitle, event.requestId, event.resolution);
   });
 
   server.on("agent.archived", async (event) => {

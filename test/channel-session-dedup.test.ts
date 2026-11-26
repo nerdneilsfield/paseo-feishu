@@ -1,0 +1,473 @@
+import { promises as fs } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LarkChannel } from "@larksuite/channel";
+import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
+import { createCardBuilders } from "../server/cards.js";
+import { createFeishuChannel } from "../server/channel.js";
+import { createSession } from "../server/session.js";
+import { createFileStore } from "../server/store.js";
+import { fakeShell } from "./fake-shell.js";
+import type {
+  AgentSummary,
+  FeishuCard,
+  PaseoPort,
+  PendingPermission,
+  SendOptions,
+  SendResult,
+  TimelineEvent,
+  TimelinePage,
+  WorkspaceSummary,
+} from "../server/contracts.js";
+
+const OWNER = "ou_owner";
+const CHAT = "oc_dm";
+
+interface CardBtnInfo {
+  label: string;
+  value: Record<string, unknown>;
+}
+
+function extractButtons(card: FeishuCard): CardBtnInfo[] {
+  const out: CardBtnInfo[] = [];
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    const obj = node as Record<string, unknown>;
+    if (obj["tag"] === "button") {
+      const behaviors = obj["behaviors"] as Array<{ type?: string; value?: Record<string, unknown> }> | undefined;
+      const value = behaviors?.find((b) => b.type === "callback")?.value;
+      const textObj = obj["text"] as { content?: string } | undefined;
+      if (value) out.push({ label: textObj?.content ?? "", value });
+    }
+    if (obj["elements"]) walk(obj["elements"]);
+    if (obj["columns"]) walk(obj["columns"]);
+  };
+  walk((card as { body?: { elements?: unknown } }).body?.elements);
+  return out;
+}
+
+class HarnessPaseo implements PaseoPort {
+  ready = true;
+  pendings = new Map<string, PendingPermission[]>();
+  responds: Array<{ agentId: string; requestId: string; response: AgentPermissionResponse }> = [];
+  respondResult: { ok: true } | { ok: false; reason: "not_pending" | "not_connected" | "failed" } = {
+    ok: true,
+  };
+  respondError: Error | null = null;
+  agent: AgentSummary = {
+    id: "a1",
+    title: "Codex",
+    provider: "codex",
+    cwdLabel: "proj",
+    status: "idle",
+    archived: false,
+    lastActivityAt: 100,
+    pendingCount: 0,
+    workspaceId: "w1",
+  };
+
+  isReady(): boolean {
+    return this.ready;
+  }
+  async readStatus() {
+    return {
+      daemon: null,
+      daemonError: null,
+      host: {
+        hostname: "h",
+        platform: "linux",
+        cpuCount: 1,
+        loadAvg: [0, 0, 0] as [number, number, number],
+        totalMemBytes: 1,
+        freeMemBytes: 1,
+        uptimeSec: 1,
+      },
+      paseoConnected: this.ready,
+      pluginRssBytes: 1,
+    };
+  }
+  async listAgents(): Promise<AgentSummary[]> {
+    return [this.agent];
+  }
+  async listWorkspaces(): Promise<WorkspaceSummary[]> {
+    return [{ id: "w1", name: "w1", projectName: "", agents: [this.agent], directory: "/tmp" }];
+  }
+  subscribeTimeline(_agentId: string, _cb: (e: TimelineEvent) => void) {
+    return Object.assign(() => {}, {
+      ready: Promise.resolve(),
+      subscriptionId: null,
+      release: async () => {},
+    });
+  }
+  async readTimeline(): Promise<TimelinePage> {
+    return {
+      requestId: "r",
+      agentId: "a1",
+      agent: null,
+      direction: "tail",
+      projection: "projected",
+      epoch: "e1",
+      reset: false,
+      staleCursor: false,
+      gap: false,
+      window: { minSeq: 1, maxSeq: 1, nextSeq: 1 },
+      startCursor: null,
+      endCursor: null,
+      hasOlder: false,
+      hasNewer: false,
+      entries: [],
+      error: null,
+    };
+  }
+  async refreshAgent(): Promise<AgentSummary | null> {
+    return this.agent;
+  }
+  async send(
+    _agentId: string,
+    _text: string,
+    _behavior?: string,
+    _options?: SendOptions,
+  ): Promise<SendResult> {
+    return { ok: true };
+  }
+  async respondToPermission(
+    agentId: string,
+    requestId: string,
+    response: AgentPermissionResponse,
+  ): Promise<{ ok: true } | { ok: false; reason: "not_pending" | "not_connected" | "failed" }> {
+    this.responds.push({ agentId, requestId, response });
+    if (this.respondError) throw this.respondError;
+    return this.respondResult;
+  }
+  async close(): Promise<void> {}
+}
+
+let msgSeq = 0;
+
+describe("channel + session real @larksuite/channel 12h dedup integration (#5, #7)", () => {
+  let larkInstance: LarkChannel | null = null;
+  let sentCards: Array<{ messageId: string; card: FeishuCard }> = [];
+  let updatedCards: Array<{ messageId: string; card: FeishuCard }> = [];
+  let sentTexts: Array<{ to: string; text: string }> = [];
+  let failNextUpdateError: Error | null = null;
+
+  beforeEach(() => {
+    larkInstance = null;
+    sentCards = [];
+    updatedCards = [];
+    sentTexts = [];
+    failNextUpdateError = null;
+
+    vi.spyOn(LarkChannel.prototype, "fetchBotIdentity" as never).mockResolvedValue({
+      openId: "ou_bot",
+      name: "TestBot",
+    } as never);
+    vi.spyOn(LarkChannel.prototype, "connectWebSocket" as never).mockImplementation(async function (
+      this: LarkChannel,
+    ) {
+      larkInstance = this;
+    } as never);
+    vi.spyOn(LarkChannel.prototype, "send").mockImplementation(async (to: string, input: unknown) => {
+      const id = `om_dedup_${++msgSeq}_${Date.now()}`;
+      const body = input as { text?: string; card?: FeishuCard };
+      if (body.text !== undefined) sentTexts.push({ to, text: body.text });
+      if (body.card !== undefined) sentCards.push({ messageId: id, card: body.card });
+      return { messageId: id } as never;
+    });
+    vi.spyOn(LarkChannel.prototype, "updateCard").mockImplementation(
+      async (messageId: string, card: unknown) => {
+        if (failNextUpdateError) {
+          const err = failNextUpdateError;
+          failNextUpdateError = null;
+          throw err;
+        }
+        updatedCards.push({ messageId, card: card as FeishuCard });
+      },
+    );
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function setupStack() {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-dedup-"));
+    const storePath = path.join(dir, "state.json");
+    const store = createFileStore(storePath);
+    const initial = await store.load();
+    initial.binding = {
+      chatId: CHAT,
+      openId: OWNER,
+      agentId: "a1",
+      bindingRevision: 1,
+      pickerMessageId: null,
+      pickerRevision: 1,
+      pickerWorkspaceId: null,
+    };
+    await store.save(initial);
+
+    const paseo = new HarnessPaseo();
+    const feishuChannel = createFeishuChannel({
+      feishuAppId: "cli_test",
+      feishuAppSecret: "sec_test",
+      ownerOpenId: OWNER,
+    });
+    const session = await createSession({
+      ownerOpenId: OWNER,
+      store,
+      paseo,
+      feishu: feishuChannel.port,
+      cards: createCardBuilders(),
+      shell: fakeShell(),
+      defaultCwd: "/tmp",
+      shellPollMs: 5,
+      idleFlushDelayMs: 50,
+    });
+    await feishuChannel.start(session);
+    if (!larkInstance) throw new Error("LarkChannel instance not captured");
+    const dispatcher = larkInstance as unknown as {
+      dispatchToHandlers(eventType: string, raw: unknown): Promise<unknown>;
+    };
+
+    const clickCard = async (
+      messageId: string,
+      value: Record<string, unknown>,
+      formValue?: Record<string, unknown>,
+    ) => {
+      return dispatcher.dispatchToHandlers("card.action.trigger", {
+        context: { open_message_id: messageId, open_chat_id: CHAT },
+        operator: { open_id: OWNER },
+        action: {
+          tag: "button",
+          value,
+          ...(formValue !== undefined ? { form_value: formValue } : {}),
+        },
+      });
+    };
+
+    return {
+      paseo,
+      session,
+      feishuChannel,
+      clickCard,
+      cleanup: async () => {
+        await feishuChannel.stop();
+        await session.close();
+      },
+    };
+  }
+
+  function permBtnValue(card: FeishuCard, label: string): Record<string, unknown> {
+    const btn = extractButtons(card).find((b) => b.label === label);
+    if (!btn) throw new Error(`missing button ${label}`);
+    return btn.value;
+  }
+
+  it("failed respondToPermission rotates tokens and updates card so retry passes real @larksuite/channel 12h dedup", async () => {
+    const h = await setupStack();
+    try {
+      const req: PendingPermission = {
+        requestId: "req-retry-fail",
+        agentId: "a1",
+        kind: "tool",
+        title: "Run tests",
+        summary: "npm test",
+        actions: [
+          { id: "allow", label: "允许本次", behavior: "allow", variant: "primary", synthetic: true },
+          { id: "deny", label: "拒绝", behavior: "deny", synthetic: true },
+        ],
+        mappable: true,
+      };
+      h.paseo.pendings.set("a1", [req]);
+      await h.session.onPermissionRequested(h.session.currentScope()!, "Codex", req);
+      await vi.waitFor(() => expect(sentCards).toHaveLength(1));
+      const cardMsgId = sentCards[0]!.messageId;
+      const firstAllowVal = permBtnValue(sentCards[0]!.card, "允许本次");
+
+      // 首次提交失败（例如 daemon 暂时拒答/刷新未出 pending）
+      h.paseo.respondResult = { ok: false, reason: "failed" };
+      const firstRes = await h.clickCard(cardMsgId, firstAllowVal);
+      expect(firstRes).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(1));
+
+      // 必须轮换 token 并更新卡片，否则 @larksuite/channel 12 小时 dedup 会静默吞掉重击
+      await vi.waitFor(() => expect(updatedCards).toHaveLength(1));
+      const rotatedVal = permBtnValue(updatedCards[0]!.card, "允许本次");
+      expect(rotatedVal["t"]).not.toBe(firstAllowVal["t"]);
+
+      // 用旧 token 再次点击会被 @larksuite/channel 真实 12h dedup 吞掉（返回 undefined）
+      h.paseo.respondResult = { ok: true };
+      const droppedBySdk = await h.clickCard(cardMsgId, firstAllowVal);
+      expect(droppedBySdk).toBeUndefined();
+      expect(h.paseo.responds).toHaveLength(1);
+
+      // 用更新后卡片上的新 token 重试，真实穿透 SDK dedup 并成功提交
+      const retryRes = await h.clickCard(cardMsgId, rotatedVal);
+      expect(retryRes).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(2));
+      await vi.waitFor(() => expect(updatedCards).toHaveLength(2));
+      expect(JSON.stringify(updatedCards[1]!.card)).toContain("已允许");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("thrown respondToPermission rotates tokens so retry passes real @larksuite/channel 12h dedup", async () => {
+    const h = await setupStack();
+    try {
+      const req: PendingPermission = {
+        requestId: "req-retry-throw",
+        agentId: "a1",
+        kind: "tool",
+        title: "Run tests",
+        summary: "npm test",
+        actions: [
+          { id: "allow", label: "允许本次", behavior: "allow", variant: "primary", synthetic: true },
+          { id: "deny", label: "拒绝", behavior: "deny", synthetic: true },
+        ],
+        mappable: true,
+      };
+      await h.session.onPermissionRequested(h.session.currentScope()!, "Codex", req);
+      await vi.waitFor(() => expect(sentCards).toHaveLength(1));
+      const cardMsgId = sentCards[0]!.messageId;
+      const firstAllowVal = permBtnValue(sentCards[0]!.card, "允许本次");
+
+      h.paseo.respondError = new Error("rpc timeout");
+      await h.clickCard(cardMsgId, firstAllowVal);
+      await vi.waitFor(() => expect(updatedCards).toHaveLength(1));
+      const rotatedVal = permBtnValue(updatedCards[0]!.card, "允许本次");
+      expect(rotatedVal["t"]).not.toBe(firstAllowVal["t"]);
+
+      h.paseo.respondError = null;
+      const retryRes = await h.clickCard(cardMsgId, rotatedVal);
+      expect(retryRes).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(2));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("offline Paseo rejection rotates tokens and updates card so retry after reconnect passes real @larksuite/channel 12h dedup", async () => {
+    const h = await setupStack();
+    try {
+      const req: PendingPermission = {
+        requestId: "req-retry-offline",
+        agentId: "a1",
+        kind: "tool",
+        title: "Run tests",
+        summary: "npm test",
+        actions: [
+          { id: "allow", label: "允许本次", behavior: "allow", variant: "primary", synthetic: true },
+          { id: "deny", label: "拒绝", behavior: "deny", synthetic: true },
+        ],
+        mappable: true,
+      };
+      await h.session.onPermissionRequested(h.session.currentScope()!, "Codex", req);
+      await vi.waitFor(() => expect(sentCards).toHaveLength(1));
+      const cardMsgId = sentCards[0]!.messageId;
+      const firstAllowVal = permBtnValue(sentCards[0]!.card, "允许本次");
+
+      h.paseo.ready = false;
+      const offRes = await h.clickCard(cardMsgId, firstAllowVal);
+      expect(offRes).toMatchObject({ toast: { type: "error" } });
+      // SDK dedup 已记录 firstAllowVal；卡片必须刷出新 token 才能在重连后重按
+      await vi.waitFor(() => expect(updatedCards).toHaveLength(1));
+      const rotatedVal = permBtnValue(updatedCards[0]!.card, "允许本次");
+      expect(rotatedVal["t"]).not.toBe(firstAllowVal["t"]);
+
+      h.paseo.ready = true;
+      expect(await h.clickCard(cardMsgId, firstAllowVal)).toBeUndefined();
+      expect(h.paseo.responds).toHaveLength(0);
+
+      const retryRes = await h.clickCard(cardMsgId, rotatedVal);
+      expect(retryRes).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(1));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("question validation failure keeps original tokens usable when updateCard fails, and rotates submit token on updateCard success", async () => {
+    const h = await setupStack();
+    try {
+      const qReq: PendingPermission = {
+        requestId: "req-q-dedup",
+        agentId: "a1",
+        kind: "question",
+        title: "Pick framework",
+        summary: "Choose framework",
+        rawInput: {
+          questions: [{ question: "Framework?", header: "Framework", options: [{ label: "Vitest" }], allowOther: true }],
+        },
+        questions: [
+          {
+            question: "Framework?",
+            header: "Framework",
+            options: [{ label: "Vitest" }],
+            multiSelect: false,
+            allowOther: true,
+            allowEmpty: false,
+          },
+        ],
+        mappable: true,
+      };
+      await h.session.onPermissionRequested(h.session.currentScope()!, "QA", qReq);
+      await vi.waitFor(() => expect(sentCards).toHaveLength(1));
+      const cardMsgId = sentCards[0]!.messageId;
+      const origVitestVal = permBtnValue(sentCards[0]!.card, "Vitest");
+      const origSubmitVal = permBtnValue(sentCards[0]!.card, "提交自定义回答");
+      const origDismissVal = permBtnValue(sentCards[0]!.card, "取消");
+
+      // Case A: updateCard 失败 -> 旧卡仍在用户面前，Vitest 与 取消 按钮绝不能被提前吊销
+      failNextUpdateError = new Error("feishu card update failed");
+      const invalidA = await h.clickCard(cardMsgId, origSubmitVal, { q0_txt: "   " });
+      expect(invalidA).toMatchObject({ toast: { type: "warning" } });
+      await vi.waitFor(() => expect(sentTexts.some((t) => t.text.includes("卡片刷新失败"))).toBe(true));
+
+      const stillValidOptionRes = await h.clickCard(cardMsgId, origVitestVal);
+      expect(stillValidOptionRes).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(1));
+      expect(h.paseo.responds[0]?.response).toMatchObject({
+        behavior: "allow",
+        updatedInput: { answers: { Framework: "Vitest" } },
+      });
+      await vi.waitFor(() => expect(updatedCards.some((u) => u.messageId === cardMsgId)).toBe(true));
+      // 确保未点过的 origDismissVal 不影响下面 Case B
+      expect(origDismissVal["t"]).toBeTruthy();
+
+      // Case B: updateCard 成功 -> 旧 submit 被 SDK 12h dedup 吃掉，新 submit token 可正常提交
+      const qReq2: PendingPermission = { ...qReq, requestId: "req-q-dedup-2" };
+      updatedCards = [];
+      await h.session.onPermissionRequested(h.session.currentScope()!, "QA", qReq2);
+      await vi.waitFor(() => expect(sentCards).toHaveLength(2));
+      const msgId2 = sentCards[1]!.messageId;
+      const oldSubmit2 = permBtnValue(sentCards[1]!.card, "提交自定义回答");
+
+      const invalidB = await h.clickCard(msgId2, oldSubmit2, { q0_txt: "" });
+      expect(invalidB).toMatchObject({ toast: { type: "warning" } });
+      await vi.waitFor(() => expect(updatedCards.filter((u) => u.messageId === msgId2)).toHaveLength(1));
+      const newSubmit2 = permBtnValue(updatedCards.find((u) => u.messageId === msgId2)!.card, "提交自定义回答");
+      expect(newSubmit2["t"]).not.toBe(oldSubmit2["t"]);
+
+      // 旧 token 再次点 submit 会被 SDK 12h dedup 吞掉
+      expect(await h.clickCard(msgId2, oldSubmit2, { q0_txt: "Mocha" })).toBeUndefined();
+      expect(h.paseo.responds).toHaveLength(1);
+
+      // 新 token 带有效表单内容重提，成功通过 SDK dedup 并送达 Paseo
+      const validB = await h.clickCard(msgId2, newSubmit2, { q0_txt: "Mocha" });
+      expect(validB).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(2));
+      expect(h.paseo.responds[1]?.response).toMatchObject({
+        behavior: "allow",
+        updatedInput: { answers: { Framework: "Mocha" } },
+      });
+    } finally {
+      await h.cleanup();
+    }
+  });
+});

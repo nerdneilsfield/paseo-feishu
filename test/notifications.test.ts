@@ -279,6 +279,7 @@ describe("registerNotifications", () => {
       t.session.currentScope(),
       "Relay",
       "req-1",
+      { behavior: "allow" },
     );
 
     await t.emit("agent.archived", { agent, archivedAt: "2026-01-01" });
@@ -335,6 +336,18 @@ describe("registerNotifications", () => {
     const t = setup();
     await t.emit("agent.archived", { agent, archivedAt: "2026-01-01" });
     expect(t.session.onAgentArchived).toHaveBeenCalledWith(t.session.currentScope(), "Relay");
+  });
+
+  it("permission_resolved 转发 event.resolution 给 session.onPermissionResolved", async () => {
+    const t = setup();
+    const resolution = { behavior: "deny", message: "Denied on desktop" };
+    await t.emit("agent.permission_resolved", { agent, requestId: "req-1", resolution });
+    expect(t.session.onPermissionResolved).toHaveBeenCalledWith(
+      t.session.currentScope(),
+      "Relay",
+      "req-1",
+      resolution,
+    );
   });
 
   it("逆序取最后一段助手文本", async () => {

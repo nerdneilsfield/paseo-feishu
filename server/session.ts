@@ -62,6 +62,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   let switching = false;
   // 审批/提问在途集合：同一 requestId 的第二次点击（含相反按钮）在首个结果落定前一律拒绝。
   const inFlightPermissions = new Set<string>();
+  const observedResolutions = new Map<
+    string,
+    { resolution?: AgentPermissionResponse; agentTitle: string }
+  >();
   // 每个 agent 的出队互斥锁与重试标记：避免并发 flushQueue 重复发送队首。
   const flushingAgents = new Set<string>();
   const flushPendingRecheck = new Set<string>();
@@ -90,7 +94,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     sendStarted: boolean;
     messageId: string | null;
     deferredFinalCard: FeishuCard | null;
+    finalCard: FeishuCard | null;
     tokens: Set<string>;
+    rotateChain: Promise<void>;
   }
   type TokenBinding =
     | { kind: "permission_action"; requestId: string; action: PermissionAction }
@@ -1142,15 +1148,124 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   function finalizeRequestCard(req: OpenRequest, finalCard: FeishuCard): void {
+    req.finalCard = finalCard;
     if (req.messageId) {
       const messageId = req.messageId;
-      openRequests.delete(req.requestId);
+      if (openRequests.get(req.requestId) === req) openRequests.delete(req.requestId);
       runBackground(feishu.updateCard(messageId, finalCard), "permission_card_finalize");
     } else if (req.sendStarted) {
       req.deferredFinalCard = finalCard;
     } else {
-      openRequests.delete(req.requestId);
+      if (openRequests.get(req.requestId) === req) openRequests.delete(req.requestId);
     }
+  }
+
+  function matchesLocalPermissionResponse(
+    local: AgentPermissionResponse,
+    actual: AgentPermissionResponse | undefined,
+  ): boolean {
+    if (!actual) return true;
+    if (actual.behavior !== local.behavior) return false;
+    if (
+      local.selectedActionId !== undefined &&
+      actual.selectedActionId !== undefined &&
+      actual.selectedActionId !== local.selectedActionId
+    ) {
+      return false;
+    }
+    if (
+      local.behavior === "allow" &&
+      actual.behavior === "allow" &&
+      local.updatedInput?.answers !== undefined &&
+      actual.updatedInput?.answers !== undefined &&
+      JSON.stringify(local.updatedInput.answers) !== JSON.stringify(actual.updatedInput.answers)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function rotateRequestCard(
+    req: OpenRequest,
+    cardMessageId: string,
+    validationError?: string,
+  ): Promise<boolean> {
+    const work = req.rotateChain.then(async (): Promise<boolean> => {
+      if (closed || req.status !== "open") return false;
+      const oldTokens = new Set(req.tokens);
+      const refreshed = buildInteractiveCard(req, validationError);
+      const newTokens = [...req.tokens].filter((t) => !oldTokens.has(t));
+      try {
+        await feishu.updateCard(cardMessageId, refreshed);
+      } catch (err) {
+        // 更新卡片失败时保留仍显示在用户端卡片上的旧 token，只回收未送达的新 token。
+        for (const token of newTokens) {
+          activeTokens.delete(token);
+          req.tokens.delete(token);
+        }
+        logErr(`updateCard ${short(cardMessageId)}`, err);
+        if (req.status === "open" && !closed) {
+          await safeSendText(req.chatId, "卡片刷新失败，可尝试点击其他按钮，或回 Paseo 处理。");
+        }
+        return false;
+      }
+      if (req.status === "open" || req.status === "in_flight") {
+        for (const token of oldTokens) {
+          if (activeTokens.delete(token)) {
+            rememberRetiredToken(token, "请求已更新，请使用最新卡片重试");
+          }
+          req.tokens.delete(token);
+        }
+        return true;
+      }
+      // 刷新期间请求已落终态：撤回新 token 并恢复终态卡，避免卡片停在可点击样式。
+      for (const token of newTokens) {
+        activeTokens.delete(token);
+        req.tokens.delete(token);
+      }
+      if (req.finalCard) {
+        await feishu
+          .updateCard(cardMessageId, req.finalCard)
+          .catch((err) => logErr(`restore finalCard ${short(cardMessageId)}`, err));
+      }
+      return false;
+    });
+    req.rotateChain = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    return work;
+  }
+
+  async function settleRequestElsewhere(
+    req: OpenRequest,
+    agentTitle: string,
+    fallbackMsgId?: string,
+    notifyText?: string,
+  ): Promise<void> {
+    const wasExpired = req.status === "expired";
+    if (!wasExpired) req.status = "settled";
+    revokeRequestTokens(req, wasExpired ? "卡片已过期" : "该请求已处理");
+    liveReplies.resolvePendingPermission(req.requestId);
+    await markPermissionDecided(req.requestId, "resolved_elsewhere", "local");
+    if (!wasExpired) {
+      const resolvedCard = cards.permissionResolved({
+        agentTitle: agentTitle || req.agentTitle,
+        outcome: "resolved_elsewhere",
+      });
+      const cardId = req.messageId ?? fallbackMsgId;
+      if (cardId) {
+        req.finalCard = resolvedCard;
+        if (openRequests.get(req.requestId) === req) openRequests.delete(req.requestId);
+        await feishu
+          .updateCard(cardId, resolvedCard)
+          .catch((err) => logErr("updateCard resolved_elsewhere", err));
+      } else {
+        finalizeRequestCard(req, resolvedCard);
+      }
+    }
+    if (notifyText) await safeSendText(req.chatId, notifyText);
+    scheduleIdleFlushAfterRequestResolved(req.agentId);
   }
 
   function expireAgentRequests(agentId: string, reason: string): void {
@@ -1267,7 +1382,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       sendStarted: false,
       messageId: null,
       deferredFinalCard: null,
+      finalCard: null,
       tokens: new Set(),
+      rotateChain: Promise.resolve(),
     };
     openRequests.set(permission.requestId, req);
 
@@ -1338,9 +1455,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     scope: BindingScope,
     agentTitle: string,
     requestId: string,
+    resolution?: AgentPermissionResponse,
   ): Promise<void> {
     if (closed || !isCurrentScope(scope)) return;
     liveReplies.resolvePendingPermission(requestId);
+    if (inFlightPermissions.has(requestId)) {
+      observedResolutions.set(requestId, { resolution, agentTitle });
+      return;
+    }
     if (!(await markPermissionDecided(requestId, "resolved_elsewhere", "external"))) return;
     if (closed || !isCurrentScope(scope)) return;
     const req = openRequests.get(requestId);
@@ -1422,7 +1544,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (req.status === "in_flight" || inFlightPermissions.has(req.requestId)) {
       return toast("info", "该请求已处理或正在处理");
     }
-    if (!paseo.isReady()) return toast("error", "Paseo 未连接，消息未发送");
+    if (!paseo.isReady()) {
+      // 被 SDK 12h dedup 记录的这次点击已不可复用，先刷出新 token 再提示未连接。
+      runBackground(
+        rotateRequestCard(req, req.messageId ?? evt.messageId).then(() => undefined),
+        "permission_offline_refresh",
+      );
+      return toast("error", "Paseo 未连接，消息未发送");
+    }
 
     let response: AgentPermissionResponse;
     let outcome: "allow" | "deny" | "answered";
@@ -1449,11 +1578,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       const mode = questionCardMode(questions) === "buttons_with_other" ? "buttons_with_other" : "form";
       const validated = buildQuestionSubmitAnswers(questions, evt.formValue, mode);
       if (!validated.ok) {
-        // @larksuite/channel 去重键不含 formValue：校验失败必须换发新 token 并刷新卡片，否则用户改完重提会被吞。
-        revokeRequestTokens(req, "请求已更新，请使用最新卡片重试");
-        const refreshed = buildInteractiveCard(req, validated.error);
+        // @larksuite/channel 去重键不含 formValue：需更新卡片并换新 token，且仅在 updateCard 成功后吊销旧 token。
         const cardMessageId = req.messageId ?? evt.messageId;
-        runBackground(feishu.updateCard(cardMessageId, refreshed), "question_validation_refresh");
+        runBackground(
+          rotateRequestCard(req, cardMessageId, validated.error).then(() => undefined),
+          "question_validation_refresh",
+        );
         return toast("warning", validated.error);
       }
       response = buildQuestionAnswerResponse(validated.answers, req.permission.rawInput);
@@ -1464,6 +1594,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     // 同步占位：同一 requestId 的第二次点击（包括相反按钮）在首个结果落定前一律拒绝。
     req.status = "in_flight";
     inFlightPermissions.add(req.requestId);
+    observedResolutions.delete(req.requestId);
     const requestId = req.requestId;
     const targetAgent = req.agentId;
     const targetChat = req.chatId;
@@ -1476,36 +1607,43 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             res = await paseo.respondToPermission(targetAgent, requestId, response);
           } catch (err) {
             logErr("respondToPermission", err);
+            const observed = observedResolutions.get(requestId);
+            if (observed) {
+              observedResolutions.delete(requestId);
+              inFlightPermissions.delete(requestId);
+              await settleRequestElsewhere(req, observed.agentTitle, fallbackMsgId);
+              return;
+            }
             if (req.status === "in_flight") req.status = "open";
+            inFlightPermissions.delete(requestId);
+            await rotateRequestCard(req, req.messageId ?? fallbackMsgId);
             await safeSendText(targetChat, "审批提交时发生错误，未重复提交，请到 Paseo 核对。");
             return;
           }
           if (!res.ok) {
             if (res.reason === "not_pending") {
-              const wasExpired = req.status === "expired";
-              if (!wasExpired) req.status = "settled";
-              revokeRequestTokens(req, wasExpired ? "卡片已过期" : "该请求已处理");
-              liveReplies.resolvePendingPermission(requestId);
-              await markPermissionDecided(requestId, "resolved_elsewhere", "local");
-              if (!wasExpired) {
-                const resolvedCard = cards.permissionResolved({
-                  agentTitle: req.agentTitle,
-                  outcome: "resolved_elsewhere",
-                });
-                const cardId = req.messageId ?? fallbackMsgId;
-                if (cardId) {
-                  openRequests.delete(requestId);
-                  await feishu.updateCard(cardId, resolvedCard).catch((err) => logErr("updateCard resolved_elsewhere", err));
-                } else {
-                  finalizeRequestCard(req, resolvedCard);
-                }
-              }
-              await safeSendText(targetChat, "该请求已处理。");
-              scheduleIdleFlushAfterRequestResolved(targetAgent);
+              await settleRequestElsewhere(req, req.agentTitle, fallbackMsgId, "该请求已处理。");
+              return;
+            }
+            const observed = observedResolutions.get(requestId);
+            if (observed) {
+              observedResolutions.delete(requestId);
+              inFlightPermissions.delete(requestId);
+              await settleRequestElsewhere(req, observed.agentTitle, fallbackMsgId);
               return;
             }
             if (req.status === "in_flight") req.status = "open";
+            inFlightPermissions.delete(requestId);
+            await rotateRequestCard(req, req.messageId ?? fallbackMsgId);
             await safeSendText(targetChat, `审批未成功（${res.reason}），未重复提交，请到 Paseo 核对。`);
+            return;
+          }
+
+          const observed = observedResolutions.get(requestId);
+          if (observed && !matchesLocalPermissionResponse(response, observed.resolution)) {
+            observedResolutions.delete(requestId);
+            inFlightPermissions.delete(requestId);
+            await settleRequestElsewhere(req, observed.agentTitle, fallbackMsgId);
             return;
           }
 
@@ -1524,21 +1662,23 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           }
 
           if (!wasExpired) {
+            const resolvedCard = cards.permissionResolved({ agentTitle: req.agentTitle, outcome, detail });
+            req.finalCard = resolvedCard;
             const cardId = req.messageId ?? fallbackMsgId;
+            if (req.messageId || !req.sendStarted) {
+              if (openRequests.get(requestId) === req) openRequests.delete(requestId);
+            }
             try {
-              await feishu.updateCard(
-                cardId,
-                cards.permissionResolved({ agentTitle: req.agentTitle, outcome, detail }),
-              );
+              await feishu.updateCard(cardId, resolvedCard);
             } catch (err) {
               logErr(`updateCard ${short(cardId)}`, err);
               await safeSendText(targetChat, `已提交（${detail ?? outcome}），但卡片更新失败。`);
             }
-            if (req.messageId || !req.sendStarted) openRequests.delete(requestId);
           }
           scheduleIdleFlushAfterRequestResolved(targetAgent);
         } finally {
           inFlightPermissions.delete(requestId);
+          observedResolutions.delete(requestId);
         }
       })(),
       "permission_decision",
@@ -1639,6 +1779,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     openRequests.clear();
     activeTokens.clear();
     retiredTokens.clear();
+    observedResolutions.clear();
     await saveChain;
     await Promise.allSettled([...pending]);
     await saveChain;
