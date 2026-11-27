@@ -277,10 +277,22 @@ class ControlledPaseo implements PaseoPort {
     }
     return { ok: true };
   }
-  async dispatchSend(agentId: string, text: string, behavior?: ActiveTurnBehavior): Promise<SendResult> {
+  dropNextDispatch = false;
+  async dispatchSend(
+    agentId: string,
+    text: string,
+    behavior?: ActiveTurnBehavior,
+    onDispatched?: () => void,
+  ): Promise<SendResult> {
     this.sends.push({ kind: "dispatch", agentId, text, behavior });
-    if (this.sendBehavior) return this.sendBehavior("dispatch", agentId, text, behavior);
+    if (this.dropNextDispatch) {
+      this.dropNextDispatch = false;
+      this.ready = false;
+      return { ok: false, reason: "not_connected" };
+    }
     if (!this._ready) return { ok: false, reason: "not_connected" };
+    onDispatched?.();
+    if (this.sendBehavior) return this.sendBehavior("dispatch", agentId, text, behavior);
     return this.sendQueue.shift() ?? { ok: true };
   }
   async send(
@@ -1877,5 +1889,56 @@ describe("session executor acceptance T01-T30 & V4", () => {
       errSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it("R4-2: not_connected before handle.send + failed rollback save preserves unsent:true so restart restores queue[0]", async () => {
+    // Part 1: disconnect right before handle.send + rollback save failure -> restart restores queue[0] without "可能已发出"
+    const s = await createBoundStack();
+    s.paseo.readBehavior = async () => page({}, "busy", "t1", true);
+    await s.session.idle();
+    await s.session.handleText(incoming("must-not-drop", "id-r4-2a"));
+
+    s.paseo.dropNextDispatch = true;
+    s.store.saveBehavior = (next) => {
+      // Fail only the rollback save after not_connected cleared inFlight back into queue
+      if (next.inFlight["a1"] === undefined && (next.queue["a1"]?.length ?? 0) > 0) {
+        return false;
+      }
+      return true;
+    };
+
+    s.paseo.readBehavior = async () => page({});
+    s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toContain("must-not-drop"));
+    await s.session.idle();
+    // Disk still holds unsent: true because handle.send was never reached and rollback save failed
+    expect(s.store.state.inFlight["a1"]?.unsent).toBe(true);
+    await s.session.close();
+
+    const sRestart = await createBoundStack({ persisted: s.store.state });
+    await vi.waitFor(() => expect(sRestart.sends.map((x) => x.text)).toEqual(["must-not-drop"]));
+    expect(sRestart.feishu.texts.some((t) => t.text.includes("可能已发出"))).toBe(false);
+    await sRestart.session.close();
+
+    // Part 2: once handle.send actually starts (onDispatched fires), unsent is stripped -> crash/restart warns without resending
+    const s2 = await createBoundStack();
+    s2.paseo.readBehavior = async () => page({}, "busy", "t1", true);
+    await s2.session.idle();
+    await s2.session.handleText(incoming("may-have-sent", "id-r4-2b"));
+    const hangSend = deferred<SendResult>();
+    s2.paseo.sendBehavior = async () => hangSend.promise;
+    s2.paseo.readBehavior = async () => page({});
+    s2.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await vi.waitFor(() => expect(s2.sends.map((x) => x.text)).toEqual(["may-have-sent"]));
+    await vi.waitFor(() =>
+      expect(s2.store.state.inFlight["a1"] && s2.store.state.inFlight["a1"].unsent).toBeUndefined(),
+    );
+    await s2.session.close();
+
+    const s2Restart = await createBoundStack({ persisted: s2.store.state });
+    await s2Restart.session.idle();
+    expect(s2Restart.sends).toHaveLength(0);
+    expect(s2Restart.feishu.texts.some((t) => t.text.includes("可能已发出"))).toBe(true);
+    await s2Restart.session.close();
   });
 });

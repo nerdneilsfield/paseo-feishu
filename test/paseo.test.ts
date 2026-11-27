@@ -326,6 +326,30 @@ describe("createPaseoPort", () => {
     } finally {
       errSpy.mockRestore();
     }
+
+    // dispatchSend 仅在实际调用 handle.send 时触发 onDispatched，not_connected 时不触发
+    const onDispatched = vi.fn();
+    refHandle(api, "d2").send.mockResolvedValueOnce({} as never);
+    await (port.dispatchSend as (a: string, t: string, b?: "steer", cb?: () => void) => Promise<unknown>)(
+      "d2",
+      "hello",
+      "steer",
+      onDispatched,
+    );
+    expect(onDispatched).toHaveBeenCalledTimes(1);
+    const offlineSetup = setupClient("disconnected");
+    const offlinePort = createPaseoPort({ paseoUrl: "ws://x" });
+    const offlineDispatched = vi.fn();
+    expect(
+      await (offlinePort.dispatchSend as (a: string, t: string, b?: "steer", cb?: () => void) => Promise<unknown>)(
+        "d2",
+        "hello",
+        "steer",
+        offlineDispatched,
+      ),
+    ).toEqual({ ok: false, reason: "not_connected" });
+    expect(offlineDispatched).not.toHaveBeenCalled();
+    expect(refHandle(offlineSetup.api, "d2").send).not.toHaveBeenCalled();
   });
 
   it("respondToPermission 在 ownedSubscriptions 连接使用 respondToPermissionAndWait 定向回执", async () => {

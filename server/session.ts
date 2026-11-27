@@ -166,6 +166,7 @@ function withTimeout<T>(
 type SessionEvent =
   | { type: "startup" }
   | { type: "close" }
+  | { type: "sendDispatched"; agentId: string; opId: OpId }
   | { type: "text"; msg: IncomingText; done: () => void }
   | { type: "cardAction"; evt: IncomingCardAction; respond: (r: CardResponse) => void }
   | { type: "paseoConnection"; connected: boolean }
@@ -3364,7 +3365,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
         const item = q.shift()!;
         if (q.length === 0) delete state.persisted.queue[label.agentId];
-        // 两阶段持久化 A1：第 1 阶段写盘带 unsent: true，第 2 阶段连接复核后再剥离 unsent。
+        // 持久化 inFlight 时保留 unsent: true，仅当确实调用 handle.send() 才由 sendDispatched 剥离。
         state.persisted.inFlight[label.agentId] = { ...stripUnsent(item), unsent: true };
         const ok1 = await ctx.save();
         if (!ok1) {
@@ -3386,7 +3387,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           return;
         }
 
-        // 第 1 阶段写盘期间若已断线/关闭/归档，立即放回队首；即使回滚写盘也失败，磁盘上仍有 unsent: true！
+        // 写盘期间若已断线/关闭/归档，立即放回队首；即使回滚写盘也失败，磁盘上仍有 unsent: true！
         if (state.closed || !state.connected || !paseo.isReady() || ops.archived) {
           delete state.persisted.inFlight[label.agentId];
           if (!ops.archived) {
@@ -3399,31 +3400,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           return;
         }
 
-        // 第 2 阶段：剥离 unsent 正式占位，失败则回滚内存队列（磁盘保 unsent: true 不丢消息）
-        state.persisted.inFlight[label.agentId] = stripUnsent(item);
-        const ok2 = await ctx.save();
-        if (!ok2) {
+        releaseSlot(state, label.agentId, "writeSlot", opId);
+        const sendOpId = ctx.nextOpId();
+        if (!claimSlot(state, label.agentId, "writeSlot", sendOpId)) {
           delete state.persisted.inFlight[label.agentId];
           const restored = state.persisted.queue[label.agentId] ?? (state.persisted.queue[label.agentId] = []);
           restored.unshift(stripUnsent(item));
-          state.saveRetryPending = true;
-          releaseSlot(state, label.agentId, "writeSlot", opId);
-          if (ctx.isClosed()) return;
-          scheduleAdvanceBackoff(ops, advanceSaveBackoffMs);
-          if (!ops.backoffNotified) {
-            ops.backoffNotified = true;
-            emitSendText(ctx, bound.chatId, "状态写盘失败，排队消息暂未发送，将在稍后重试。");
-          }
+          if (!(await ctx.save())) state.saveRetryPending = true;
+          if (!ctx.isClosed()) stepTail(ctx);
           return;
         }
-        if (ctx.isClosed()) {
-          releaseSlot(state, label.agentId, "writeSlot", opId);
-          return;
-        }
-
-        releaseSlot(state, label.agentId, "writeSlot", opId);
-        const sendOpId = ctx.nextOpId();
-        claimSlot(state, label.agentId, "writeSlot", sendOpId);
         bound.sent = { opId: sendOpId, armedAtSeq: state.eventSeq, sendSettledSeq: null };
         ops.inFlightSend = {
           opId: sendOpId,
@@ -3440,7 +3426,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             generation: bound.generation,
             item: stripUnsent(item),
           },
-          run: () => paseo.dispatchSend(label.agentId, item.text, item.behavior),
+          run: () =>
+            paseo.dispatchSend(label.agentId, item.text, item.behavior, () => {
+              if (!state.closed && !executor.isClosing()) {
+                executor.post({ type: "sendDispatched", agentId: label.agentId, opId: sendOpId });
+              }
+            }),
         });
         return;
       }
@@ -4700,6 +4691,17 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
         case "advanceRetryDue": {
           stepTail(ctx);
+          return;
+        }
+
+        case "sendDispatched": {
+          if (state.closed || ctx.isClosed()) return;
+          const ops = state.ops.get(event.agentId);
+          if (!ops || ops.inFlightSend?.opId !== event.opId) return;
+          const cur = state.persisted.inFlight[event.agentId];
+          if (!cur || cur.unsent !== true) return;
+          state.persisted.inFlight[event.agentId] = stripUnsent(cur);
+          if (!(await ctx.save())) state.saveRetryPending = true;
           return;
         }
 

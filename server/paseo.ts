@@ -330,11 +330,14 @@ export function createPaseoPort(
     agentId: string,
     text: string,
     behavior?: ActiveTurnBehavior,
+    onDispatched?: () => void,
   ): Promise<SendResult> {
     if (!isConnected()) return { ok: false, reason: "not_connected" };
     const handle = api.agents.ref(agentId);
     try {
-      await handle.send(text, behavior ? { activeTurnBehavior: behavior } : undefined);
+      const sendPromise = handle.send(text, behavior ? { activeTurnBehavior: behavior } : undefined);
+      onDispatched?.();
+      await sendPromise;
       return { ok: true };
     } catch (err) {
       logError("paseo.send.failed", err, { agentId: idHint(agentId) }, [config.paseoPassword ?? ""]);

@@ -121,7 +121,7 @@
 
 `queue` 不是上游协议里的概念：`activeTurnBehavior` 只有 `interrupt` 和 `steer`，桌面端的排队是它自己的前端内存状态。所以这里的队列由插件管理，并按 agent 持久化在状态文件里，重启不丢。
 
-队列一轮只推一条：每条排队的消息都由一个独立轮次承接，也避免一次塞满 agent。推送采取“只读预检（`precheck`）→ 两阶段持久化 `inFlight`（先写 `unsent: true` 再复核连接并剥离标记）→ 真正派发（`dispatchSend`）”两步串行推进：预检失败绝不写出队也不写入 `inFlight`；派发返回 `not_connected` 时确定未发出，清理 `inFlight` 并退回队首等待重连或下次推进；派发返回 `unknown` 时可能已发出，清理 `inFlight` 且绝不自动重发（提示用户到 Paseo 核对）；`rejected` / `archived` / `not_found` 时清理 `inFlight` 并提示用户。每个 agent 队列上限 20 条，满了会拒绝并提示，而不是无限堆积。
+队列一轮只推一条：每条排队的消息都由一个独立轮次承接，也避免一次塞满 agent。推送采取“只读预检（`precheck`）→ 持久化带 `unsent: true` 的 `inFlight` → 真正派发（`dispatchSend`，仅在确实调用 `handle.send()` 后再剥离 `unsent`）”两步串行推进：预检失败绝不写出队也不写入 `inFlight`；派发返回 `not_connected` 时确定未发出，清理 `inFlight` 并退回队首（若退回写盘也失败，磁盘保留的 `unsent: true` 仍保证重启时放回队首）；派发返回 `unknown` 时可能已发出，清理 `inFlight` 且绝不自动重发（提示用户到 Paseo 核对）；`rejected` / `archived` / `not_found` 时清理 `inFlight` 并提示用户。每个 agent 队列上限 20 条，满了会拒绝并提示，而不是无限堆积。
 
 入队、`/queue clear`、`/behavior` 切换与绑定切换均在关键状态写盘成功后再向用户确认；若写盘失败则回滚内存状态并明确提示失败，绝不谎报已排队、已清空或已切换。
 
@@ -216,7 +216,7 @@
 | `notified` | 已发送通知的幂等键 | 最近插入的 500 条 |
 | `decidedPermissions` | 已处理的权限/提问请求 ID 及结果（`allow`、`deny`、`answered`、`resolved_elsewhere`、`unconfirmed`） | 最近插入的 500 条 |
 | `queue` | 按 agentId 分组的排队消息 FIFO 队列 | 每个 agent 20 条 |
-| `inFlight` | 按 agentId 分组的在途排队消息（第 1 阶段持久化带 `unsent: true`，发送前剥离） | 每个 agent 至多 1 条 |
+| `inFlight` | 按 agentId 分组的在途排队消息（预写带 `unsent: true`，实际调用 `handle.send()` 后再剥离） | 每个 agent 至多 1 条 |
 | `sendBehavior` | 忙时发送方式（`queue`、`steer`、`interrupt`） | 1 项 |
 | `shellJobs` | 持久化跟进的后台 `/shell` 任务列表 | 按需保留任务记录 |
 | `shellPending` | 等待二次确认的危险 `/shell` 命令（含创建时 `cwd` 与过期时间） | 至多 1 条 |
@@ -254,7 +254,7 @@
 
 - 插件启动时先非阻塞发起 Paseo 连接，随后加载状态文件；进入串行执行器后，以 `startup` 作为队列首事件执行启动门禁（`startupDone` 置位前不处理来信、不出队）：将持久化的 `inFlight` 中带 `unsent: true` 的确定未发出条目无提示放回队首，对不带 `unsent` 的残留 `inFlight` 条目做清理而不重发并提示用户到 Paseo 核对。完成恢复后再启动飞书长连接。Paseo 连接失败只写日志，飞书照常启动；连接由 SDK 自动重连，连上之前消息会收到“Paseo 未连接，消息未发送”。
 - 状态文件读取失败（含文件损坏）时，飞书长连接不会启动，插件保持空载。
-- 插件停止时并行停止飞书长连接与后端清理，且后端严格按顺序关闭：先调用 `session.close()`（取消计时器、解绑监听、以关闭提示释放所有未完成文字回调与卡片回调，并等待 `executor.close()` 排空当前步与在途异步副作用），再调用 `paseo.close()`（先 `api.dispose()` 后 `daemonClient.close()`）。停止预算约 4 秒，超时则被宿主强制结束。
+- 插件停止时并行停止飞书长连接与后端清理，且后端严格按顺序关闭：先向串行执行器投递 `close` 收尾事件（停收新事件、丢弃停机阶段步骤产生的未派发效果与定时器、以关闭提示释放所有未完成文字与卡片回调并完成当前步骤收尾），再调用 `paseo.close()`（先 `api.dispose()` 后 `daemonClient.close()`）。停止预算约 4 秒，超时则被宿主强制结束。
 - 插件不会创建、归档、分离或停止任何 agent，停止插件也不影响正在运行的 agent。
 
 ## 已知限制
@@ -267,6 +267,6 @@
 - 上游边界一（跨端竞争，无原子空闲直发）：Paseo 没有“仅当空闲时才发送”的原子发送接口，`precheck` 看到空闲后到 `handle.send()` 落到 daemon 之间，其他客户端（例如桌面端）可能同时开启新轮次，插件只能做最大努力预检而无法跨端互斥。
 - 上游边界二（`unknown` 发送结果不可消除）：`handle.send()` 或定向权限应答在断线或超时后落入 `unknown` 时，插件无法事后区分请求究竟已送达 daemon 还是在半途丢失，只能清掉 `inFlight` 并提示用户到 Paseo 核对，绝不盲目重发，避免重复执行。
 - 上游边界三（计划/提问批准后的慢启动跟进）：上游不会对批准计划或外部回答后“是否以及何时启动 follow-up 回合”给出原子承诺，桌面端应答也只有领域事件通知而无定向回执；插件使用有界的 `followUpWait` 等待窗口吸收常见启动延迟，但极端慢启动超出窗口后仍可能与 queued 消息的自动推进竞争。
-- 上游边界四（残缺领域事件与第 2 阶段崩溃窗）：部分 provider（如 OpenCode）的权限解决领域事件只携带 `{ behavior: "allow" }` 而缺失动作 ID 或表单答案，缺乏定向回执时只能落定为中性 `unconfirmed`；此外若进程在剥离 `unsent: true` 并调用 `handle.send()` 之后、发送结果写盘之前崩溃，重启后的 `startup` 门禁无法确认该条是否已发出，只能清理 `inFlight` 并提醒核对，不能自动重发。
+- 上游边界四（残缺领域事件与发送后崩溃窗）：部分 provider（如 OpenCode）的权限解决领域事件只携带 `{ behavior: "allow" }` 而缺失动作 ID 或表单答案，缺乏定向回执时只能落定为中性 `unconfirmed`；此外若进程在实际调用 `handle.send()` 并剥离 `unsent: true` 之后、发送结果写盘之前崩溃，重启后的 `startup` 门禁无法确认该条是否已发出，只能清理 `inFlight` 并提醒核对，不能自动重发。
 - 依赖版本不锁定。上游的破坏性更新会让插件在加载或运行时失败，此时需要更新插件。
 - 以下环节尚未用真实飞书应用验证：长连接、卡片渲染（含 Card 2.0 `form` / `select_static` / `multi_select_static` / `input` 控件）与按钮/表单回传、3 秒回调时限、真实消息收发。以下环节尚未在真实 daemon 上验证：`turn_ended` 与全量审批/提问/归档 hook 触发、向 agent 发送消息、通过 `respondToPermissionAndWait` 定向回执与表单提交应答、带密码的连接。

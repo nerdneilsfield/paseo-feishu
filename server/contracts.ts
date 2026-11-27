@@ -370,11 +370,12 @@ export interface PaseoPort {
   refreshAgent(agentId: string): Promise<AgentSummary | null>;
   /** 只读发送前预检：核对未归档、无待处理权限、空闲，绝不调用 handle.send()。 */
   precheckAgent(agentId: string, options?: SendOptions): Promise<PrecheckResult>;
-  /** 直接发送（已预检且写入 inFlight 后使用）：只调用一次 handle.send()。 */
+  /** 直接发送（已预检且写入 inFlight 后使用）：只调用一次 handle.send()，并在确实调用后触发 onDispatched。 */
   dispatchSend(
     agentId: string,
     text: string,
     behavior?: ActiveTurnBehavior,
+    onDispatched?: () => void,
   ): Promise<SendResult>;
   /** 预检并发送（直发与兼容调用）。 */
   send(
