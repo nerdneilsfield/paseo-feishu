@@ -299,8 +299,153 @@ describe("real startup assembly with restored session", () => {
       expect(feishu.updateCard).toHaveBeenCalledOnce();
       expect(feishu.sendText).toHaveBeenCalledOnce();
     } finally {
-      cleanup();
+      await cleanup();
       await flush();
     }
+  });
+
+  it("returns a cleanup Promise that awaits channel.stop, ordered session.close -> paseo.close, and idempotent repeated calls", async () => {
+    const channelStop = deferred<void>();
+    const paseoClose = deferred<void>();
+    const saveEntered = deferred<void>();
+    const saveGate = deferred<void>();
+    const events: string[] = [];
+
+    const connListeners = new Set<(c: boolean) => void>();
+    const unsubscribe = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "sub", release: async () => {} });
+    const paseo = {
+      connect: vi.fn(async () => {}),
+      isReady: () => true,
+      onConnectionState: vi.fn((cb: (c: boolean) => void) => {
+        connListeners.add(cb);
+        cb(true);
+        return () => connListeners.delete(cb);
+      }),
+      precheckAgent: vi.fn(async () => ({ ok: true as const })),
+      dispatchSend: vi.fn(async () => ({ ok: true as const })),
+      send: vi.fn(async () => ({ ok: true as const })),
+      subscribeTimeline: vi.fn(() => unsubscribe),
+      readTimeline: vi.fn(async () => ({ ...snapshot, agent: { title: "Idle", status: "idle" } }) as unknown as TimelinePage),
+      close: vi.fn(async () => {
+        events.push("paseo.close.start");
+        await paseoClose.promise;
+        events.push("paseo.close.done");
+      }),
+    };
+    const feishu = { sendCard: vi.fn(async () => "reply"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
+    let session: SessionController | undefined;
+    const channel = {
+      port: feishu,
+      start: vi.fn(async (created: SessionController) => {
+        session = created;
+      }),
+      stop: vi.fn(async () => {
+        events.push("channel.stop.start");
+        await channelStop.promise;
+        events.push("channel.stop.done");
+      }),
+    };
+    const state = emptyState();
+    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null, pickerWorkspaceId: null };
+    let holdTextSave = false;
+    const store: Store = {
+      load: async () => state,
+      save: vi.fn(async (next) => {
+        if (holdTextSave && next.deliveries["m-hold"]?.state === "claimed") {
+          saveEntered.resolve();
+          await saveGate.promise;
+        }
+      }),
+    };
+    mocks.paseo.mockReturnValue(paseo as unknown as ConnectablePaseoPort);
+    mocks.channel.mockReturnValue(channel as FeishuChannel);
+    mocks.store.mockReturnValue(store);
+
+    const cleanup = contribute({ on: vi.fn() } as unknown as Parameters<typeof contribute>[0]);
+    await flush();
+    await session!.idle();
+
+    holdTextSave = true;
+    const pText = session!.handleText({ messageId: "m-hold", chatId: "c", text: "in-flight save" });
+    await saveEntered.promise;
+
+    let resolved = false;
+    const firstCleanup = cleanup();
+    expect(firstCleanup).toBeInstanceOf(Promise);
+    const secondCleanup = cleanup();
+    expect(secondCleanup).toBe(firstCleanup);
+    void Promise.resolve(firstCleanup).then(() => {
+      resolved = true;
+    });
+
+    await flush();
+    expect(resolved).toBe(false);
+    expect(paseo.close).not.toHaveBeenCalled();
+
+    channelStop.resolve();
+    await flush();
+    expect(resolved).toBe(false);
+    expect(paseo.close).not.toHaveBeenCalled();
+
+    saveGate.resolve();
+    await pText;
+    await flush();
+    expect(events.slice(0, 3)).toEqual(["channel.stop.start", "channel.stop.done", "paseo.close.start"]);
+    expect(resolved).toBe(false);
+
+    paseoClose.resolve();
+    await firstCleanup;
+    expect(resolved).toBe(true);
+    expect(channel.stop).toHaveBeenCalledOnce();
+    expect(paseo.close).toHaveBeenCalledOnce();
+  });
+
+  it("awaits in-progress startup load before closing created session and paseo when cleanup runs early", async () => {
+    const load = deferred<ReturnType<typeof emptyState>>();
+    const order: string[] = [];
+    const unsubscribe = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "sub", release: async () => {} });
+    const paseo = {
+      connect: vi.fn(async () => {}),
+      isReady: () => false,
+      onConnectionState: vi.fn((cb: (c: boolean) => void) => {
+        cb(false);
+        return () => {
+          order.push("session.closed");
+        };
+      }),
+      subscribeTimeline: vi.fn(() => unsubscribe),
+      readTimeline: vi.fn(async () => snapshot),
+      close: vi.fn(async () => {
+        order.push("paseo.close");
+      }),
+    };
+    const channel = {
+      port: { sendCard: vi.fn(async () => "c"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) },
+      start: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+    };
+    const store: Store = { load: () => load.promise, save: vi.fn(async () => {}) };
+    mocks.paseo.mockReturnValue(paseo as unknown as ConnectablePaseoPort);
+    mocks.channel.mockReturnValue(channel as FeishuChannel);
+    mocks.store.mockReturnValue(store);
+
+    const cleanup = contribute({ on: vi.fn() } as unknown as Parameters<typeof contribute>[0]);
+    let resolved = false;
+    const donePromise = Promise.resolve(cleanup()).then(() => {
+      resolved = true;
+    });
+
+    await flush();
+    expect(resolved).toBe(false);
+    expect(paseo.close).not.toHaveBeenCalled();
+
+    const earlyState = emptyState();
+    earlyState.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null, pickerWorkspaceId: null };
+    load.resolve(earlyState);
+    await donePromise;
+    expect(resolved).toBe(true);
+    expect(channel.start).not.toHaveBeenCalled();
+    expect(order).toEqual(["session.closed", "paseo.close"]);
+    expect(paseo.close).toHaveBeenCalledOnce();
   });
 });

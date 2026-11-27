@@ -61,14 +61,14 @@ export function readConfig(env: NodeJS.ProcessEnv): PluginConfig {
   };
 }
 
-// contribute 必须同步返回 cleanup（宿主不等待 Promise）。所有异步启动放进 start()。
-export default function contribute(server: PluginServerContext): () => void {
+// contribute 同步返回清理回调（类型为 PluginCleanup），Paseo 宿主在停机时等待其返回的 Promise（plugin-process.ts:534 / runtime.ts:1693）。
+export default function contribute(server: PluginServerContext): () => Promise<void> {
   let config: PluginConfig;
   try {
     config = readConfig(process.env);
   } catch (err) {
     logError("config", err);
-    return () => {};
+    return async () => {};
   }
 
   logInfo("startup.config.loaded", {
@@ -86,6 +86,7 @@ export default function contribute(server: PluginServerContext): () => void {
 
   let session: SessionController | null = null;
   let stopped = false;
+  let cleanupPromise: Promise<void> | null = null;
 
   const shell = createShellPort({
     shell: defaultShell(process.env),
@@ -94,7 +95,7 @@ export default function contribute(server: PluginServerContext): () => void {
 
   registerNotifications(server, { session: () => session });
 
-  void (async () => {
+  const sessionReady: Promise<SessionController | null> = (async () => {
     // 非阻塞启动 Paseo 连接（由 paseo.onConnectionState 自动驱动观测），再载入 session 并启动飞书通道。
     void paseo.connect();
     logInfo("startup.session.loading", { stateFile: config.stateFile });
@@ -108,24 +109,34 @@ export default function contribute(server: PluginServerContext): () => void {
       defaultCwd: process.cwd(),
     });
     if (stopped) {
-      await created.close();
-      return;
+      return created;
     }
     session = created;
     logInfo("startup.session.ready", { agentId: idHint(created.currentScope()?.agentId) });
     await channel.start(created);
+    if (stopped) {
+      await channel.stop().catch((err) => logError("shutdown.channel", err));
+      return created;
+    }
     logInfo("startup.ready", { paseoConnected: paseo.isReady() });
-  })().catch((err) => logError("startup.failed", err));
+    return created;
+  })().catch((err) => {
+    logError("startup.failed", err);
+    return null;
+  });
 
   return () => {
+    if (cleanupPromise) return cleanupPromise;
     stopped = true;
     logInfo("shutdown.started");
-    void Promise.allSettled([
+    cleanupPromise = Promise.allSettled([
       channel.stop(),
       (async () => {
-        await session?.close();
+        const activeSession = session ?? (await sessionReady);
+        await activeSession?.close();
         await paseo.close();
       })(),
-    ]);
+    ]).then(() => undefined);
+    return cleanupPromise;
   };
 }
