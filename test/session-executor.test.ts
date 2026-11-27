@@ -2222,4 +2222,62 @@ describe("session executor acceptance T01-T30 & V4", () => {
     expect(s2.store.state.shellJobs[0]?.notified).toBe(true);
     await s2.session.close();
   });
+
+  it("R4-8a: precheckSend(not_found) runs full archived teardown and blocks stale permission card clicks", async () => {
+    const s = await createBoundStack();
+    s.paseo.readBehavior = async () => page({}, "working", "t1", true);
+    s.session.onTurnStarted("a1", "A1", "t1");
+    await vi.waitFor(() => expect(s.feishu.cards).toHaveLength(1));
+
+    // Queue a message behind t1
+    await s.session.handleText(incoming("queued-8a", "m-8a"));
+    expect(s.store.state.queue["a1"]).toHaveLength(1);
+
+    // Hold precheckSend in flight when t1 ends
+    const precheckEntered = deferred<void>();
+    const precheckGate = deferred<{ ok: true } | { ok: false; reason: "not_found" }>();
+    s.paseo.precheckBehavior = async () => {
+      precheckEntered.resolve();
+      return precheckGate.promise;
+    };
+    s.paseo.readBehavior = async () => page({});
+    s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await precheckEntered.promise;
+
+    // While precheckSend is in flight, a permission card and an active turn arrive on A1
+    const perm = makeToolPerm("req-r4-8a", "a1");
+    s.paseo.pendings.set("a1", [perm]);
+    s.session.onPermissionRequested("a1", "A1", perm);
+    await vi.waitFor(() => expect(s.feishu.cards.some((c) => JSON.stringify(c.card).includes("允许本次"))).toBe(true));
+    const permCard = s.feishu.cards.find((c) => JSON.stringify(c.card).includes("允许本次"))!;
+    const tok = extractBtnToken(permCard.card, "允许本次");
+
+    // Precheck completes with not_found -> must run full teardown!
+    precheckGate.resolve({ ok: false, reason: "not_found" });
+    await s.session.idle();
+
+    // 1) Pending permission card must be expired and subsequent click rejected
+    expect(
+      s.feishu.updates.some((u) => u.messageId === permCard.messageId && JSON.stringify(u.card).includes("当前会话不可用")),
+    ).toBe(true);
+    const clickRes = await s.session.handleCardAction({
+      messageId: permCard.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: tok },
+    });
+    expect(clickRes).toEqual({ toast: { type: "info", content: "卡片已过期" } });
+    expect(s.paseo.responds).toHaveLength(0);
+
+    // 2) Bound session must be marked unavailable/archived: follow-up text refuses to send, no further turn cards
+    const cardsBefore = s.feishu.cards.length;
+    await s.session.handleText(incoming("after-not-found", "m-8a-after"));
+    await s.session.idle();
+    expect(s.sends).toHaveLength(0);
+    expect(s.feishu.texts.at(-1)?.text).toContain("已归档");
+    s.session.onTurnStarted("a1", "A1", "t-after");
+    await s.session.idle();
+    expect(s.feishu.cards).toHaveLength(cardsBefore);
+
+    await s.session.close();
+  });
 });

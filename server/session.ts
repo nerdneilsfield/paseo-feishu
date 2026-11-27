@@ -2529,7 +2529,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       respond(toast("info", "该请求已处理"));
       return;
     }
-    if (rec.lifecycle === "archived" || rec.card.status === "expired") {
+    if (
+      rec.lifecycle === "archived" ||
+      rec.card.status === "expired" ||
+      state.ops.get(rec.agentId)?.archived ||
+      (state.bound?.agentId === rec.agentId && state.bound.view === "archived")
+    ) {
       respond(toast("info", "卡片已过期"));
       return;
     }
@@ -3311,6 +3316,23 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             return;
           }
           if (precheck.reason === "not_found") {
+            clearFollowUpWait(ops);
+            clearAdvanceTimer(label.agentId);
+            expireAgentRequests(ctx, label.agentId, "当前会话不可用", "archive");
+            if (state.bound?.agentId === label.agentId) {
+              unsubscribeBound();
+              if (state.bound.turn) {
+                clearTurnCardDue(state.bound.agentId, state.bound.generation, state.bound.turn.startedSeq);
+                state.bound.turn.sealed = true;
+                state.bound.turn = null;
+                state.bound.lastTurnSealedSeq = state.eventSeq;
+              }
+              state.bound.sent = null;
+              state.bound.snapshotPendingIds.clear();
+              state.bound.view = "archived";
+              state.bound.established = false;
+              state.bound.dirty = false;
+            }
             const dropped = [...(state.persisted.queue[label.agentId] ?? [])];
             ops.archived = true;
             ops.archivedAtSeq = state.eventSeq;
