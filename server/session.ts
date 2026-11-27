@@ -4089,7 +4089,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           for (const token of label.newTokens) state.activeTokens.delete(token);
           const [retired] = rec.retiredCards.splice(retiredIdx, 1);
           const msgId = retired!.messageId ?? label.messageId;
-          if (outcome.ok && msgId) {
+          if ((outcome.ok || outcome.error instanceof CardTimeoutError) && msgId) {
             emitCardUpdate(ctx, msgId, retired!.finalCard);
           }
           maybeCleanupRequest(state, rec);
@@ -4190,6 +4190,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
 
         if (res.reason === "not_pending") {
+          const observedBehavior = rec.observedResolution?.resolution?.behavior;
           await settleRequest(ctx, rec, "resolved_elsewhere", "resolved_elsewhere", undefined, {
             externalAgentTitle: rec.agentTitle,
             fallbackMessageId: label.fallbackMessageId,
@@ -4201,7 +4202,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
               state,
               rec.agentId,
               rec.permission.kind,
-              rec.observedResolution?.resolution?.behavior,
+              observedBehavior,
             )
           ) {
             armFollowUpWait(ops, rec.requestId);

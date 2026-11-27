@@ -242,6 +242,23 @@ describe("toPendingPermission", () => {
     expect(toPendingPermission("a1", fakePermissionRequest({ kind: "other", actions: undefined })).mappable).toBe(false);
     expect(toPendingPermission("a1", fakePermissionRequest({ kind: "other" })).mappable).toBe(true);
   });
+
+  it("summary 截断到 300 字符且 tool/mode/other 绝不把 input/detail 放入 summary", () => {
+    const long = "x".repeat(500);
+    const p = toPendingPermission(
+      "a1",
+      fakePermissionRequest({ title: long, description: long }),
+    );
+    expect(p.summary.length).toBeLessThanOrEqual(300);
+    expect(p.summary).not.toContain("SECRET");
+    const withSecretInput = fakePermissionRequest({
+      input: { PASSWORD: "s3cret" } as never,
+      detail: { command: "rm -rf /" } as never,
+    });
+    const q = toPendingPermission("a1", withSecretInput);
+    expect(q.summary).not.toContain("s3cret");
+    expect(q.summary).not.toContain("rm -rf");
+  });
 });
 
 describe("createPaseoPort", () => {
@@ -463,5 +480,48 @@ describe("createPaseoPort", () => {
     const port = createPaseoPort({ paseoUrl: "ws://x" });
     await expect(port.readTimeline("a1", { direction: "tail" })).rejects.toThrow("not connected");
     expect(api.agents.ref).not.toHaveBeenCalled();
+  });
+
+  it("refreshAgent 先 refresh，null 表示不存在", async () => {
+    const { api } = setupClient();
+    const port = createPaseoPort({ paseoUrl: "ws://x" });
+    refHandle(api, "a1").refresh.mockResolvedValue(null);
+    expect(await port.refreshAgent("a1")).toBeNull();
+    refHandle(api, "a2").refresh.mockResolvedValue({
+      agent: fakeSnapshot({ id: "a2" }),
+      project: null,
+    });
+    expect((await port.refreshAgent("a2"))?.id).toBe("a2");
+  });
+
+  it("send 和 respondToPermission 失败通过 logError 输出并脱敏 paseoPassword", async () => {
+    const { api, daemonClient } = setupClient();
+    const port = createPaseoPort({ paseoUrl: "ws://x", paseoPassword: "secret-paseo-pw" });
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const s = refHandle(api, "s1");
+      s.refresh.mockResolvedValue({ agent: fakeSnapshot({ id: "s1" }), project: null });
+      s.send.mockRejectedValue(new Error("reject with secret-paseo-pw"));
+      await expect(port.send("s1", "hi")).resolves.toEqual({ ok: false, reason: "rejected" });
+
+      const p = refHandle(api, "p1");
+      p.refresh.mockImplementation(async () => {
+        p.pendingPermissions = [fakePermissionRequest()];
+        return { agent: fakeSnapshot({ id: "p1" }), project: null };
+      });
+      daemonClient.respondToPermissionAndWait.mockRejectedValueOnce(new Error("rpc fail secret-paseo-pw"));
+      await expect(port.respondToPermission("p1", "req-1", { behavior: "allow" })).resolves.toEqual({
+        ok: false,
+        reason: "failed",
+      });
+
+      const output = errSpy.mock.calls.flat().join("\n");
+      expect(output).toContain('"event":"paseo.send.failed"');
+      expect(output).toContain('"event":"paseo.permission.respond.failed"');
+      expect(output).not.toContain("secret-paseo-pw");
+      expect(output).toContain("[redacted]");
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });

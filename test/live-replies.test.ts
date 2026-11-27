@@ -70,6 +70,7 @@ async function setupSession(opts: {
   initialPage?: TimelinePage;
   connected?: boolean;
   readyPromise?: Promise<void>;
+  observationReadyTimeoutMs?: number;
 } = {}) {
   const st = emptyState();
   st.binding = {
@@ -153,6 +154,9 @@ async function setupSession(opts: {
     defaultCwd: "/tmp",
     cardWriteIntervalMs: 1_000,
     timelineReadIntervalMs: 1_000,
+    ...(opts.observationReadyTimeoutMs !== undefined
+      ? { observationReadyTimeoutMs: opts.observationReadyTimeoutMs }
+      : {}),
   });
 
   return {
@@ -646,6 +650,166 @@ describe("live replies lifecycle through serial executor", () => {
     postRestoreGate.resolve(page("恢复后进展"));
     await vi.advanceTimersByTimeAsync(1_100);
     expect(JSON.stringify(t.feishu.updateCard.mock.calls)).toContain("恢复后进展");
+    await t.session.close();
+  });
+
+  it("observationReadyTimeoutMs and subscription error enter faulted without reconnect loops, retrying once only on explicit user input", async () => {
+    // 1. observationReadyTimeoutMs fires -> enters faulted, does NOT auto-reconnect, retries once on explicit steer input
+    const never = new Promise<void>(() => {});
+    const tTimeout = await setupSession({ readyPromise: never, observationReadyTimeoutMs: 500 });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(tTimeout.paseo.subscribeTimeline).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(200);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(tTimeout.paseo.subscribeTimeline).toHaveBeenCalledTimes(1);
+
+    await tTimeout.session.handleText({ messageId: "m-beh-to", chatId: "c", text: "/behavior steer" });
+    await tTimeout.session.handleText({ messageId: "m-retry-to", chatId: "c", text: "retry-after-timeout" });
+    expect(tTimeout.sends).toHaveLength(0);
+    expect(tTimeout.feishu.sendText.mock.calls.at(-1)?.[1]).toContain("动态回复观察中断");
+    expect(tTimeout.paseo.subscribeTimeline).toHaveBeenCalledTimes(2);
+    await tTimeout.session.close();
+
+    // 2. subscription error -> enters faulted without reconnect loops, retries once on explicit steer input
+    const tErr = await setupSession();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(tErr.paseo.subscribeTimeline).toHaveBeenCalledTimes(1);
+    tErr.event({ type: "error", error: "subscription lost" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(tErr.paseo.subscribeTimeline).toHaveBeenCalledTimes(1);
+
+    await tErr.session.handleText({ messageId: "m-beh-err", chatId: "c", text: "/behavior steer" });
+    await tErr.session.handleText({ messageId: "m-retry-err1", chatId: "c", text: "trigger-resync" });
+    expect(tErr.sends).toHaveLength(0);
+    expect(tErr.feishu.sendText.mock.calls.at(-1)?.[1]).toContain("动态回复观察中断");
+    expect(tErr.paseo.subscribeTimeline).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(20);
+    await tErr.session.handleText({ messageId: "m-retry-err2", chatId: "c", text: "sent-after-resync" });
+    expect(tErr.sends.map((x) => x.text)).toEqual(["sent-after-resync"]);
+    await tErr.session.close();
+  });
+
+  it("final update failure falls back, including a current binding with no active card; card creation failure falls back once; reminder failure never resends body", async () => {
+    // 1. card creation failure falls back once to final body
+    const tCreate = await setupSession();
+    tCreate.feishu.sendCard.mockRejectedValueOnce(new Error("card create failed"));
+    await vi.advanceTimersByTimeAsync(20);
+    tCreate.read.mockResolvedValue(page("最终创建兜底"));
+    tCreate.session.onTurnEnded("a", "会话", "t", { kind: "completed" });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(tCreate.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(tCreate.feishu.sendText.mock.calls[0]?.[1]).toBe("会话 · 已完成\n最终创建兜底");
+    await tCreate.session.close();
+
+    // 2. final update failure falls back once
+    const tUpdate = await setupSession();
+    await vi.advanceTimersByTimeAsync(20);
+    tUpdate.feishu.updateCard.mockRejectedValueOnce(new Error("update failed"));
+    tUpdate.read.mockResolvedValue(page("最终更新兜底"));
+    tUpdate.session.onTurnEnded("a", "会话", "t", { kind: "completed" });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(tUpdate.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(tUpdate.feishu.sendText.mock.calls[0]?.[1]).toBe("会话 · 已完成\n最终更新兜底");
+    await tUpdate.session.close();
+
+    // 3. reminder sendText failure never resends body (attempted once cleanly)
+    const tReminder = await setupSession();
+    await vi.advanceTimersByTimeAsync(20);
+    tReminder.feishu.sendText.mockRejectedValueOnce(new Error("reminder failed"));
+    tReminder.read.mockResolvedValue(page("卡片成功"));
+    tReminder.session.onTurnEnded("a", "会话", "t", { kind: "completed" });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(tReminder.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "会话 · 已完成");
+    await tReminder.session.close();
+
+    // 4. current binding with no active card: fast finish whose sendCard fails falls back without exposing old turn text
+    const idleBind = await setupSession({ initialPage: page("旧答案", { agent: null }) });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(idleBind.feishu.sendCard).not.toHaveBeenCalled();
+    idleBind.feishu.sendCard.mockRejectedValueOnce(new Error("no-card send failed"));
+    idleBind.read.mockResolvedValue(
+      page("新轮最终", {
+        agent: { title: "会话", status: "idle", activeTurn: null } as TimelinePage["agent"],
+        entries: [
+          {
+            provider: "codex",
+            turnId: "new-turn",
+            timestamp: "now",
+            seqStart: 2,
+            seqEnd: 2,
+            sourceSeqRanges: [],
+            collapsed: [],
+            item: { type: "assistant_message", text: "新轮最终" },
+          },
+        ],
+      }),
+    );
+    idleBind.session.onTurnStarted("a", "会话", "new-turn");
+    idleBind.session.onTurnEnded("a", "会话", "new-turn", { kind: "completed" });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(idleBind.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(idleBind.feishu.sendText.mock.calls[0]?.[1]).toBe("会话 · 已完成\n新轮最终");
+    expect(idleBind.feishu.sendText.mock.calls[0]?.[1]).not.toContain("旧答案");
+    await idleBind.session.close();
+  });
+
+  it("rejects a previous epoch turn", async () => {
+    const t = await setupSession();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
+
+    const newEpochPage = page("new epoch progress", {
+      epoch: "new",
+      agent: { title: "会话", status: "running", activeTurn: { turnId: "t20" } } as TimelinePage["agent"],
+      entries: [
+        {
+          provider: "codex",
+          turnId: "t20",
+          timestamp: "now",
+          seqStart: 1,
+          seqEnd: 1,
+          sourceSeqRanges: [],
+          collapsed: [],
+          item: { type: "assistant_message", text: "new epoch progress" },
+        },
+      ],
+    });
+    t.read.mockResolvedValue(newEpochPage);
+    t.event({ type: "replacement", epoch: "new" });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(t.feishu.sendCard.mock.calls[1])).toContain("new epoch progress");
+
+    // Stale turn_ended for old-epoch "t" must NOT seal or overwrite active "t20" card
+    const card2UpdatesBefore = t.feishu.updateCard.mock.calls.filter(([id]) => id === "card-1").length;
+    t.read.mockResolvedValueOnce(
+      page("old epoch stale body", {
+        epoch: "e",
+        entries: [
+          {
+            provider: "codex",
+            turnId: "t",
+            timestamp: "now",
+            seqStart: 1,
+            seqEnd: 1,
+            sourceSeqRanges: [],
+            collapsed: [],
+            item: { type: "assistant_message", text: "old epoch stale body" },
+          },
+        ],
+      }),
+    );
+    t.session.onTurnEnded("a", "会话", "t", { kind: "completed" });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(t.feishu.updateCard.mock.calls.filter(([id]) => id === "card-1")).toHaveLength(card2UpdatesBefore);
+
+    // Current epoch "t20" finishes cleanly onto its own card with completion reminder
+    t.read.mockResolvedValueOnce(newEpochPage);
+    t.session.onTurnEnded("a", "会话", "t20", { kind: "completed" });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1))).toContain("new epoch progress");
+    expect(t.feishu.sendText.mock.calls.map(([, txt]) => txt)).toContain("会话 · 已完成");
     await t.session.close();
   });
 });

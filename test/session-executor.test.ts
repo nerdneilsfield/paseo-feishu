@@ -701,6 +701,38 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await s.session.idle();
     expect(s.store.state.decidedPermissions["req-t07"]?.decision).toBe("allow");
     expect(s.paseo.responds).toHaveLength(2);
+
+    // Late op1 failure returning AFTER external mismatch settled rec (activeOpId already cleared) is ignored cleanly
+    const rLate = makeToolPerm("req-t07-late", "a1");
+    s.paseo.pendings.set("a1", [rLate]);
+    s.session.onPermissionRequested("a1", "A1", rLate);
+    await s.session.idle();
+    const lateCard = s.feishu.cards.at(-1)!;
+    const lateAllow = extractBtnToken(lateCard.card, "允许本次");
+    const gateLate = deferred<RespondPermissionResult>();
+    s.paseo.respondBehavior = async () => gateLate.promise;
+    await s.session.handleCardAction({
+      messageId: lateCard.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: lateAllow },
+    });
+    await vi.waitFor(() => expect(s.paseo.responds).toHaveLength(3));
+
+    // External mismatch settles rec & clears activeOpId
+    s.paseo.pendings.set("a1", []);
+    s.session.onPermissionResolved("a1", "A1", "req-t07-late", { behavior: "deny" });
+    await vi.waitFor(() =>
+      expect(s.store.state.decidedPermissions["req-t07-late"]?.decision).toBe("resolved_elsewhere"),
+    );
+    const updatesAfterSettle = s.feishu.updates.length;
+    const textsAfterSettle = s.feishu.texts.length;
+
+    // Late op1 failure must NOT overwrite card, rotate tokens, or emit failure text
+    gateLate.resolve({ ok: false, reason: "failed" });
+    await s.session.idle();
+    expect(s.store.state.decidedPermissions["req-t07-late"]?.decision).toBe("resolved_elsewhere");
+    expect(s.feishu.updates).toHaveLength(updatesAfterSettle);
+    expect(s.feishu.texts).toHaveLength(textsAfterSettle);
     await s.session.close();
   });
 
@@ -2279,5 +2311,166 @@ describe("session executor acceptance T01-T30 & V4", () => {
     expect(s.feishu.cards).toHaveLength(cardsBefore);
 
     await s.session.close();
+  });
+
+  it("R4-8d-1: not_pending after observed matching deny preserves observedBehavior and skips followUpWait on plan rejection", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = await createBoundStack({ deps: { idleFlushDelayMs: 600 } });
+      await vi.advanceTimersByTimeAsync(20);
+      await s.session.idle();
+
+      const plan = makePlanPerm("req-r4-8d-1", "a1");
+      s.paseo.pendings.set("a1", [plan]);
+      s.session.onPermissionRequested("a1", "A1", plan);
+      await vi.advanceTimersByTimeAsync(20);
+      await s.session.idle();
+
+      const planCard = s.feishu.cards.at(-1)!;
+      const denyTok = extractBtnToken(planCard.card, "Reject");
+
+      await s.session.handleText(incoming("queued-after-plan-deny", "m-8d-1"));
+      expect(s.sends).toHaveLength(0);
+
+      // Hold respondPermission(deny) in flight, then emit matching desktop deny before not_pending returns
+      const respGate = deferred<RespondPermissionResult>();
+      s.paseo.respondBehavior = async () => respGate.promise;
+      await s.session.handleCardAction({
+        messageId: planCard.messageId,
+        chatId: CHAT,
+        action: { action: "permission_action", t: denyTok },
+      });
+      await vi.waitFor(() => expect(s.paseo.responds).toHaveLength(1));
+
+      s.paseo.pendings.set("a1", []);
+      s.session.onPermissionResolved("a1", "A1", "req-r4-8d-1", { behavior: "deny" });
+      await vi.advanceTimersByTimeAsync(5);
+
+      respGate.resolve({ ok: false, reason: "not_pending" });
+      // Check well before 600ms idleFlushDelayMs: deny must advance queue immediately without arming followUpWait
+      await vi.advanceTimersByTimeAsync(20);
+      expect(s.store.state.decidedPermissions["req-r4-8d-1"]?.decision).toBe("resolved_elsewhere");
+      expect(s.sends.map((x) => x.text)).toEqual(["queued-after-plan-deny"]);
+
+      await vi.advanceTimersByTimeAsync(600);
+      await s.session.idle();
+      await s.session.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("R4-8d-2: retiredCards PATCH hitting CardTimeoutError still emits compensating expired card overwrite", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = await createBoundStack({ deps: { cardWriteTimeoutMs: 5_000 } });
+      await vi.advanceTimersByTimeAsync(20);
+      await s.session.idle();
+
+      const rawQ = {
+        id: "req-r4-8d-2",
+        provider: "codex",
+        kind: "question",
+        name: "AskUserQuestion",
+        title: "Pick",
+        description: "Pick one",
+        input: { questions: [{ question: "Which?", header: "Which", options: [{ label: "A" }], allowOther: true }] },
+      };
+      const permQ: PendingPermission = {
+        requestId: "req-r4-8d-2",
+        agentId: "a1",
+        kind: "question",
+        title: "Pick",
+        summary: "Pick one",
+        questions: [
+          {
+            question: "Which?",
+            header: "Which",
+            options: [{ label: "A" }],
+            multiSelect: false,
+            allowOther: true,
+            allowEmpty: false,
+          },
+        ],
+        mappable: true,
+      };
+      s.paseo.pendings.set("a1", [permQ]);
+      const snapQ = () =>
+        page({ agent: { title: "A1", status: "idle", pendingPermissions: [rawQ] } as unknown as TimelinePage["agent"] });
+      s.paseo.readBehavior = async (id) => (id === "a1" ? snapQ() : page({ agentId: id }));
+      s.session.onPermissionRequested("a1", "A1", permQ);
+      await vi.advanceTimersByTimeAsync(20);
+      await s.session.idle();
+
+      const oldCard = s.feishu.cards.at(-1)!;
+      const oldSubmit = extractBtnToken(oldCard.card, "提交自定义回答");
+
+      // Hang rotate PATCH until CardTimeoutError (5_000ms) without awaiting idle()
+      s.feishu.updateCardBehavior = async (mid, card) => {
+        if (mid === oldCard.messageId && JSON.stringify(card).includes("请输入自定义回答")) {
+          return new Promise<void>(() => {});
+        }
+        s.feishu.updates.push({ messageId: mid, card });
+      };
+
+      await s.session.handleCardAction({
+        messageId: oldCard.messageId,
+        chatId: CHAT,
+        action: { action: "question_submit", t: oldSubmit },
+        formValue: { q0_txt: "   " },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+
+      // Switch A -> B -> A before CardTimeoutError so oldCard moves into rec.retiredCards
+      await s.session.handleText(incoming("/sessions", "m-sess-8d2-1"));
+      await vi.advanceTimersByTimeAsync(50);
+      const pick1 = s.feishu.cards.at(-1)!;
+      const rev1 = s.store.state.binding!.pickerRevision;
+      await s.session.handleCardAction({
+        messageId: pick1.messageId,
+        chatId: CHAT,
+        action: { action: "select_workspace", workspaceId: "w1", pickerRevision: rev1 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      await s.session.handleCardAction({
+        messageId: pick1.messageId,
+        chatId: CHAT,
+        action: { action: "select_agent", agentId: "a2", pickerRevision: rev1 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(s.session.currentScope()?.agentId).toBe("a2");
+
+      // Switch B -> A (still well before 5_000ms CardTimeoutError) -> backfill puts oldCard in retiredCards
+      await s.session.handleText(incoming("/sessions", "m-sess-8d2-2"));
+      await vi.advanceTimersByTimeAsync(50);
+      const pick2 = s.feishu.cards.at(-1)!;
+      const rev2 = s.store.state.binding!.pickerRevision;
+      await s.session.handleCardAction({
+        messageId: pick2.messageId,
+        chatId: CHAT,
+        action: { action: "select_workspace", workspaceId: "w1", pickerRevision: rev2 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      await s.session.handleCardAction({
+        messageId: pick2.messageId,
+        chatId: CHAT,
+        action: { action: "select_agent", agentId: "a1", pickerRevision: rev2 },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(s.session.currentScope()?.agentId).toBe("a1");
+
+      const updatesBeforeTimeout = s.feishu.updates.filter((u) => u.messageId === oldCard.messageId).length;
+
+      // Advance past cardWriteTimeoutMs so hung rotate PATCH hits retiredIdx >= 0 with CardTimeoutError
+      await vi.advanceTimersByTimeAsync(5_100);
+      await s.session.idle();
+
+      const oldUpdatesAfter = s.feishu.updates.filter((u) => u.messageId === oldCard.messageId);
+      expect(oldUpdatesAfter.length).toBeGreaterThan(updatesBeforeTimeout);
+      expect(JSON.stringify(oldUpdatesAfter.at(-1)!.card)).toContain("Paseo · 请求已过期");
+      await s.session.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

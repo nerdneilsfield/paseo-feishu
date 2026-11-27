@@ -200,7 +200,7 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 | 5–7 | `steer`/`interrupt` 且（`writeSlot !== null` / `view === "faulted"` / `view === "unknown"`） | 记 `deliveries = "rejected"` + `await ctx.save()`（`faulted` 重启观测） | 提示上一条发送中 / 观察中断重连 / 状态同步中 |
 | 8 | `queue` 且（`view !== "ready"` / `isBusy` / `queue.length > 0` / `inFlight` 存在） | 检查 `queue.length + (ops.inFlightSend?.fromQueueModeDirect ? 1 : 0) >= 20` 拒发；否则入队、`deliveries = "accepted"`，**`await ctx.save()`**：**`false` 立即回滚弹出并记 `"rejected"`** | 成功报“已排队（第 N 条）”；失败报“状态写盘失败，消息未入队，请稍后重试” |
 | 9 | `queue` 且 `view === "ready" && !isBusy && queue.length === 0 && !inFlight` | 占 `writeSlot`、设 `bound.sent`、置 `deliveries = "claimed"` + `await ctx.save()`（失败记日志并仍发）、派发 `directSend(text, undefined, { abortIfPendingPermissions: true, requireIdle: true })` | 见 §6.4（遇忙/待审批自动退回队首） |
-| 10 | `steer`/`interrupt` 且 `view === "ready" && !writeSlot` | 有未决审批/提问则拒发；否则占 `writeSlot`、**仅当 `!(sendBehavior === "steer" && bound.turn && !bound.turn.sealed)` 时才设 `bound.sent`**、置 `deliveries = "claimed"` + `await ctx.save()`（失败记日志照发）、派发 `directSend(text, isBusy ? sendBehavior : undefined, { abortIfPendingPermissions: true })` | `steer` 注入活跃回合不设 `bound.sent`；若此时恰好撞上新审批由 `abortIfPendingPermissions` 拦退 |
+| 10 | `steer`/`interrupt` 且 `view === "ready" && !writeSlot` | `steer` 先检查未决审批/提问（有则拒发）；占 `writeSlot`、**仅当 `!(sendBehavior === "steer" && bound.turn && !bound.turn.sealed)` 时才设 `bound.sent`**、置 `deliveries = "claimed"` + `await ctx.save()`（失败记日志照发），按模式派发 `directSend(text, busyNow ? sendBehavior : undefined, sendBehavior === "steer" ? { abortIfPendingPermissions: true } : undefined)` | `steer` 注入活跃回合不设 `bound.sent`，若此时恰好撞上新审批由 `abortIfPendingPermissions` 拦退；显式 `/behavior interrupt` 保留原生打断行为 |
 
 ---
 
