@@ -32,6 +32,7 @@ import type {
   SessionController,
   SessionDeps,
   ShellJob,
+  ShellStartingProbe,
   StatusSnapshot,
   TimelineEvent,
   TimelinePage,
@@ -138,13 +139,12 @@ function toast(type: ToastType, content: string): CardResponse {
 function mergeShellJob(prev: ShellJob, incoming: ShellJob): ShellJob {
   const endedAt = prev.endedAt ?? incoming.endedAt;
   const exitCode = prev.endedAt !== null ? (prev.exitCode ?? incoming.exitCode) : incoming.exitCode;
-  return {
-    ...prev,
-    ...incoming,
-    endedAt,
-    exitCode,
-    notified: prev.notified || incoming.notified,
-  };
+  const pid = incoming.pid ?? prev.pid;
+  const { status: _drop, ...base } = { ...prev, ...incoming, pid, endedAt, exitCode, notified: prev.notified || incoming.notified };
+  if (endedAt !== null) return base;
+  const status =
+    incoming.status === "running" || prev.status === "running" || pid !== null ? "running" : "starting";
+  return { ...base, status };
 }
 
 function withTimeout<T>(
@@ -312,7 +312,8 @@ type EffectLabel =
   | { kind: "historyCardSend"; chatId: string; agentId: string; generation: number; position: HistoryPosition }
   | { kind: "shellResolveCwd"; chatId: string; command: string }
   | { kind: "shellConfirmCard"; pendingId: string; chatId: string }
-  | { kind: "shellStart"; chatId: string; command: string; cwd: string }
+  | { kind: "shellStart"; jobId: string; chatId: string; command: string; cwd: string }
+  | { kind: "shellRecoverStarting" }
   | { kind: "shellKill"; chatId: string; job: ShellJob }
   | { kind: "shellPoll" }
   | { kind: "shellTail"; chatId: string; job: ShellJob; logNotified?: boolean }
@@ -356,7 +357,6 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   const state: SessionState = createSessionState(initialPersisted, paseo.isReady());
 
   const opRecords = new Map<OpId, OpRecord>();
-  const pendingShellStarts = new Map<OpId, Promise<ShellJob | null>>();
   const pendingCardResponds = new Set<(r: CardResponse) => void>();
   const pendingTextDones = new Set<() => void>();
   const timeoutTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -497,7 +497,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   function ensureShellPoller(): void {
     if (state.closed || executor.isClosing() || shellPollTimer !== null) return;
-    if (!state.persisted.shellJobs.some((j) => j.endedAt === null)) return;
+    if (!state.persisted.shellJobs.some((j) => j.endedAt === null && j.status !== "starting")) return;
     shellPollTimer = setInterval(() => {
       executor.post({ type: "shellPollDue" });
     }, shellPollMs);
@@ -1556,11 +1556,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
   }
 
-  async function trimAndSaveShellJob(ctx: StepContext<EffectLabel>, job: ShellJob): Promise<boolean> {
+  function upsertShellJobInMemory(job: ShellJob): void {
+    const idx = state.persisted.shellJobs.findIndex((j) => j.id === job.id);
+    if (idx >= 0) {
+      state.persisted.shellJobs[idx] = mergeShellJob(state.persisted.shellJobs[idx]!, job);
+      return;
+    }
     appendShellJobInMemory(job);
-    const ok = await ctx.save();
-    if (!ok) state.saveRetryPending = true;
-    return ok;
   }
 
   function dispatchShellStart(
@@ -1571,25 +1573,20 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (input.done) opRecords.set(startOpId, { done: input.done });
     ctx.effect({
       opId: startOpId,
-      label: { kind: "shellStart", chatId: input.chatId, command: input.command, cwd: input.cwd },
-      run: () => {
-        const raw = Promise.resolve().then(() =>
-          deps.shell.start({
-            id: input.jobId,
-            command: input.command,
-            cwd: input.cwd,
-            chatId: input.chatId,
-          }),
-        );
-        pendingShellStarts.set(startOpId, raw.then((job) => job, () => null));
-        return raw;
-      },
+      label: { kind: "shellStart", jobId: input.jobId, chatId: input.chatId, command: input.command, cwd: input.cwd },
+      run: () =>
+        deps.shell.start({
+          id: input.jobId,
+          command: input.command,
+          cwd: input.cwd,
+          chatId: input.chatId,
+        }),
     });
   }
 
   function dispatchShellPoll(ctx: StepContext<EffectLabel>): void {
     if (state.shellPolling || state.closed || ctx.isClosed()) return;
-    const unfinished = state.persisted.shellJobs.filter((j) => j.endedAt === null);
+    const unfinished = state.persisted.shellJobs.filter((j) => j.endedAt === null && j.status !== "starting");
     if (unfinished.length === 0) {
       stopShellPoller();
       return;
@@ -1790,7 +1787,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         const lines = recent.map((j) => {
           const st =
             j.endedAt === null
-              ? "运行中"
+              ? j.status === "starting"
+                ? "启动中"
+                : "运行中"
               : j.exitCode === null
                 ? "已结束（无退出码）"
                 : `退出码 ${j.exitCode}`;
@@ -1838,9 +1837,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           label: { kind: "shellKill", chatId: msg.chatId, job },
           run: async () => {
             const settled = await deps.shell.poll(job).catch(() => job);
-            if (settled.endedAt !== null) return { alreadyEnded: true, settled };
-            await deps.shell.kill(job);
-            return { alreadyEnded: false, settled };
+            if (settled.endedAt !== null) return { alreadyEnded: true, noPid: false, settled };
+            if (settled.pid === null) return { alreadyEnded: false, noPid: true, settled };
+            await deps.shell.kill(settled);
+            return { alreadyEnded: false, noPid: false, settled };
           },
         });
         return;
@@ -2483,23 +2483,49 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           respond(toast("error", "无操作权限"));
           return;
         }
+        if (action.action === "shell_cancel") {
+          state.persisted.shellPending = null;
+          const saved = await ctx.save();
+          if (!saved) {
+            state.persisted.shellPending = pendingShell;
+            if (ctx.isClosed()) return;
+            respond(toast("error", "状态写盘失败，请稍后重试"));
+            return;
+          }
+          if (ctx.isClosed()) return;
+          emitSendText(ctx, pendingShell.chatId, "已取消，未执行。");
+          respond(toast("success", "已取消"));
+          return;
+        }
+        const ts = now();
+        const jobId = `${ts.toString(36)}-${++state.shellSeq}`;
+        const startingJob: ShellJob = {
+          id: jobId,
+          command: pendingShell.command,
+          cwd: pendingShell.cwd,
+          chatId: pendingShell.chatId,
+          startedAt: ts,
+          endedAt: null,
+          exitCode: null,
+          pid: null,
+          logPath: deps.shell.logPath(jobId),
+          notified: false,
+          status: "starting",
+        };
+        const prevJobs = [...state.persisted.shellJobs];
         state.persisted.shellPending = null;
+        appendShellJobInMemory(startingJob);
         const saved = await ctx.save();
         if (!saved) {
           state.persisted.shellPending = pendingShell;
+          state.persisted.shellJobs = prevJobs;
           if (ctx.isClosed()) return;
           respond(toast("error", "状态写盘失败，请稍后重试"));
           return;
         }
         if (ctx.isClosed()) return;
-        if (action.action === "shell_cancel") {
-          emitSendText(ctx, pendingShell.chatId, "已取消，未执行。");
-          respond(toast("success", "已取消"));
-          return;
-        }
         respond(toast("loading", "正在执行…"));
         // 严格使用 pendingShell.cwd，绝不重新读取 workspaceCache！
-        const jobId = `${now().toString(36)}-${++state.shellSeq}`;
         dispatchShellStart(ctx, {
           jobId,
           chatId: pendingShell.chatId,
@@ -4394,6 +4420,29 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           return;
         }
         const jobId = `${ts.toString(36)}-${++state.shellSeq}`;
+        const startingJob: ShellJob = {
+          id: jobId,
+          command: label.command,
+          cwd,
+          chatId: label.chatId,
+          startedAt: ts,
+          endedAt: null,
+          exitCode: null,
+          pid: null,
+          logPath: deps.shell.logPath(jobId),
+          notified: false,
+          status: "starting",
+        };
+        const prevJobs = [...state.persisted.shellJobs];
+        appendShellJobInMemory(startingJob);
+        const saved = await ctx.save();
+        if (!saved) {
+          state.persisted.shellJobs = prevJobs;
+          if (ctx.isClosed()) return;
+          emitSendText(ctx, label.chatId, "状态写盘失败，命令未执行。", [label.command], opRec?.done);
+          return;
+        }
+        if (ctx.isClosed()) return;
         dispatchShellStart(ctx, {
           jobId,
           chatId: label.chatId,
@@ -4415,14 +4464,22 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       }
 
       case "shellStart": {
-        pendingShellStarts.delete(opId);
         if (!outcome.ok) {
+          state.persisted.shellJobs = state.persisted.shellJobs.filter(
+            (j) => !(j.id === label.jobId && j.status === "starting"),
+          );
+          if (!(await ctx.save())) state.saveRetryPending = true;
+          if (ctx.isClosed()) return;
           logErr("shell start", outcome.error, [label.command]);
           emitSendText(ctx, label.chatId, "命令未能启动。", [], opRec?.done);
           return;
         }
         const job = outcome.value as ShellJob;
-        await trimAndSaveShellJob(ctx, job);
+        const normalizedJob: ShellJob =
+          job.endedAt === null ? { ...job, status: "running" } : { ...job };
+        if (normalizedJob.endedAt !== null) delete normalizedJob.status;
+        upsertShellJobInMemory(normalizedJob);
+        if (!(await ctx.save())) state.saveRetryPending = true;
         if (ctx.isClosed()) return;
         logInfo("shell.started", { id: job.id, cwd: job.cwd, pid: job.pid });
         emitSendText(
@@ -4437,14 +4494,62 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return;
       }
 
+      case "shellRecoverStarting": {
+        if (outcome.ok) {
+          const probes = outcome.value as Array<{ job: ShellJob; probe: ShellStartingProbe }>;
+          const pendingCards: ShellJob[] = [];
+          const pendingNotices: Array<{ chatId: string; text: string; sensitive?: readonly string[] }> = [];
+          let changed = false;
+          for (const { job, probe } of probes) {
+            const idx = state.persisted.shellJobs.findIndex((j) => j.id === job.id);
+            if (idx < 0) continue;
+            const prev = state.persisted.shellJobs[idx]!;
+            let merged = mergeShellJob(prev, probe.job);
+            if (probe.kind === "recovered" && merged.endedAt !== null && !prev.notified && !state.closed) {
+              merged = { ...merged, notified: true };
+              pendingCards.push(merged);
+            } else if (probe.kind === "log_only") {
+              pendingNotices.push({
+                chatId: merged.chatId,
+                text: `重启前启动中的任务 #${merged.id} 已找回日志文件（${merged.logPath}），尚未拿到 PID；可用 /shell log ${merged.id} 查看输出，如需终止请到宿主机核对。`,
+              });
+            } else if (probe.kind === "missing") {
+              const { status: _drop, ...rest } = merged;
+              merged = { ...rest, endedAt: merged.endedAt ?? now(), exitCode: null, notified: true };
+              pendingNotices.push({
+                chatId: merged.chatId,
+                text: `服务重启前任务 #${merged.id} 处于启动中状态，未找到日志文件或 PID（可能未启动或已退出），请到宿主机核对：${merged.command}`,
+                sensitive: [merged.command],
+              });
+            }
+            state.persisted.shellJobs[idx] = merged;
+            changed = true;
+          }
+          if (changed) {
+            if (!(await ctx.save())) state.saveRetryPending = true;
+            if (ctx.isClosed()) return;
+          }
+          for (const cardJob of pendingCards) {
+            sendShellResultEffect(ctx, cardJob, true);
+          }
+          for (const notice of pendingNotices) {
+            emitSendText(ctx, notice.chatId, notice.text, notice.sensitive ?? []);
+          }
+        }
+        ensureShellPoller();
+        dispatchShellPoll(ctx);
+        return;
+      }
+
       case "shellKill": {
         if (!outcome.ok) {
           logErr("shell kill", outcome.error);
           opRec?.done?.();
           return;
         }
-        const { alreadyEnded, settled } = outcome.value as {
+        const { alreadyEnded, noPid, settled } = outcome.value as {
           alreadyEnded: boolean;
+          noPid: boolean;
           settled: ShellJob;
         };
         const idx = state.persisted.shellJobs.findIndex((j) => j.id === label.job.id);
@@ -4460,7 +4565,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           changed =
             merged.endedAt !== prev.endedAt ||
             merged.exitCode !== prev.exitCode ||
-            merged.notified !== prev.notified;
+            merged.notified !== prev.notified ||
+            merged.pid !== prev.pid ||
+            merged.status !== prev.status;
           if (changed) state.persisted.shellJobs[idx] = merged;
           mergedEnded = merged.endedAt !== null;
         }
@@ -4469,13 +4576,27 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             if (!(await ctx.save())) state.saveRetryPending = true;
             if (ctx.isClosed()) return;
           }
-          if (!state.persisted.shellJobs.some((j) => j.endedAt === null)) {
+          if (!state.persisted.shellJobs.some((j) => j.endedAt === null && j.status !== "starting")) {
             stopShellPoller();
           }
           emitSendText(
             ctx,
             label.chatId,
             alreadyEnded ? `#${label.job.id} 已经结束了。` : `已向 #${label.job.id} 发送终止信号。`,
+            [],
+            opRec?.done,
+          );
+          return;
+        }
+        if (noPid) {
+          if (changed) {
+            if (!(await ctx.save())) state.saveRetryPending = true;
+            if (ctx.isClosed()) return;
+          }
+          emitSendText(
+            ctx,
+            label.chatId,
+            `#${label.job.id} 尚未记录到 PID，无法通过 /shell kill 终止，请到宿主机核对（日志：${label.job.logPath}）。`,
             [],
             opRec?.done,
           );
@@ -4504,7 +4625,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             if (
               merged.endedAt === prev.endedAt &&
               merged.exitCode === prev.exitCode &&
-              merged.notified === prev.notified
+              merged.notified === prev.notified &&
+              merged.pid === prev.pid &&
+              merged.status === prev.status
             ) {
               continue;
             }
@@ -4516,7 +4639,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             if (ctx.isClosed()) return;
           }
         }
-        if (!state.persisted.shellJobs.some((j) => j.endedAt === null)) {
+        if (!state.persisted.shellJobs.some((j) => j.endedAt === null && j.status !== "starting")) {
           stopShellPoller();
         }
         return;
@@ -4580,6 +4703,26 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
                 [text],
               );
             }
+          }
+          const startingJobs = state.persisted.shellJobs.filter(
+            (j) => j.endedAt === null && j.status === "starting",
+          );
+          if (startingJobs.length > 0 && !ctx.isClosed()) {
+            ctx.effect({
+              opId: ctx.nextOpId(),
+              label: { kind: "shellRecoverStarting" },
+              run: () =>
+                Promise.all(
+                  startingJobs.map(async (job) => {
+                    try {
+                      return { job, probe: await deps.shell.probeStarting(job) };
+                    } catch (err) {
+                      logErr("shell recover starting", err);
+                      return { job, probe: { kind: "log_only", job } satisfies ShellStartingProbe };
+                    }
+                  }),
+                ),
+            });
           }
           ensureShellPoller();
           state.startupDone = true;
@@ -4850,26 +4993,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           state.navigationCards.clear();
           pendingHistory.length = 0;
 
-          // 等在途/队列中被丢弃的 shellStart 结清并落盘，避免已 spawn 进程重启后无法 /shell log 或 kill。
-          const inFlightShellStarts = [...pendingShellStarts.values()];
-          pendingShellStarts.clear();
-          if (inFlightShellStarts.length > 0) {
-            const startedJobs = await Promise.all(inFlightShellStarts);
-            let added = false;
-            for (const job of startedJobs) {
-              if (!job) continue;
-              if (!state.persisted.shellJobs.some((existing) => existing.id === job.id)) {
-                appendShellJobInMemory(job);
-                logInfo("shell.started", { id: job.id, cwd: job.cwd, pid: job.pid });
-                added = true;
-              }
-            }
-            if (added) {
-              if (!(await ctx.save())) state.saveRetryPending = true;
-            }
-          }
-
-          // 消费全部未调用的卡片回调与文字完成器（T22）
+          // 消费全部未调用的卡片回调与文字完成器（T22）；close 绝不等待外部 I/O（如 shell.start）
           for (const respond of [...pendingCardResponds]) {
             respond(toast("error", "服务已关闭"));
           }

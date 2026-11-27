@@ -112,7 +112,14 @@ export interface ShellJob {
   logPath: string;
   /** 结果是否已经推送过，避免重启后重复通知。 */
   notified: boolean;
+  /** starting: spawn 前预落盘占位；running: 已进入执行或已发现日志。结束后省略。 */
+  status?: "starting" | "running";
 }
+
+export type ShellStartingProbe =
+  | { kind: "recovered"; job: ShellJob }
+  | { kind: "log_only"; job: ShellJob }
+  | { kind: "missing"; job: ShellJob };
 
 /** 命中危险模式后暂存，等用户点确认。 */
 export interface PendingShellCommand {
@@ -133,8 +140,12 @@ export const SHELL_JOB_LIMIT = 20;
  * 是插件自己开进程，混在一起会让「端口只暴露 Paseo 操作」这条约束失效。
  */
 export interface ShellPort {
+  /** 根据任务 ID 生成对应的日志文件路径（spawn 前预落盘用）。 */
+  logPath(id: string): string;
   /** 启动一条后台命令，立刻返回任务记录。 */
   start(input: { id: string; command: string; cwd: string; chatId: string }): Promise<ShellJob>;
+  /** 启动期探测重启前遗留的 starting 记录（按 .exit / .pid / .log 找回或判失联）。 */
+  probeStarting(job: ShellJob): Promise<ShellStartingProbe>;
   /** 补全任务的终态：读退出码文件，或判断进程已消失。已结束则原样返回。 */
   poll(job: ShellJob): Promise<ShellJob>;
   /** 日志尾部；超出 maxChars 时从尾部截断并注明。 */

@@ -41,6 +41,7 @@ const shellJobSchema = z.object({
   pid: z.number().nullable(),
   logPath: z.string(),
   notified: z.boolean(),
+  status: z.enum(["starting", "running"]).optional(),
 });
 
 const pendingShellSchema = z.object({

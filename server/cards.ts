@@ -383,7 +383,9 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       // 配色只回答「成没成」：跑着是蓝，成功绿，非零退出红，没退出码是橙。
       const template = running ? "blue" : failed ? "red" : job.exitCode === null ? "orange" : "green";
       const state = running
-        ? "运行中"
+        ? job.status === "starting"
+          ? "启动中"
+          : "运行中"
         : job.exitCode === null
           ? "已结束（没有退出码，可能被信号终止）"
           : `退出码 ${job.exitCode}`;

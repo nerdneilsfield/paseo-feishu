@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createShellPort, defaultShell, describeRisk } from "../server/shell.js";
 import type { ShellJob, ShellPort } from "../server/contracts.js";
 
@@ -103,6 +103,98 @@ describe("createShellPort", () => {
     const adopted = await revived.poll({ ...job, endedAt: null, exitCode: null });
     expect(adopted.endedAt).not.toBeNull();
     expect(adopted.exitCode).toBe(0);
+  });
+
+  it("exposes logPath(id) and recovers running, finished, log_only, or missing starting jobs after restart", async () => {
+    const dir = await jobsDir();
+    const port = createShellPort({ shell: "/bin/sh", jobsDir: dir });
+    expect(port.logPath("j-run")).toBe(path.join(dir, "j-run.log"));
+
+    const started = await port.start({
+      id: "j-run",
+      command: "echo booted; sleep 30",
+      cwd: "/tmp",
+      chatId: "c",
+    });
+    expect(started.status).toBe("running");
+
+    const revived = createShellPort({ shell: "/bin/sh", jobsDir: dir });
+    try {
+      const probe = await revived.probeStarting({
+        id: "j-run",
+        command: "echo booted; sleep 30",
+        cwd: "/tmp",
+        chatId: "c",
+        startedAt: 100,
+        endedAt: null,
+        exitCode: null,
+        pid: null,
+        logPath: revived.logPath("j-run"),
+        notified: false,
+        status: "starting",
+      });
+      expect(probe.kind).toBe("recovered");
+      expect(probe.job.pid).toEqual(started.pid);
+      expect(probe.job.status).toBe("running");
+      await vi.waitFor(async () => expect(await revived.readTail(probe.job, 3000)).toContain("booted"));
+
+      await revived.kill(probe.job);
+      const exited = await waitForExit(revived, probe.job);
+      expect(exited.endedAt).not.toBeNull();
+    } finally {
+      await port.kill(started);
+    }
+
+    // Already exited -> probeStarting returns recovered with endedAt & exitCode
+    const doneJob = await port.start({ id: "j-exit", command: "true", cwd: "/tmp", chatId: "c" });
+    await waitForExit(port, doneJob);
+    const probeExited = await revived.probeStarting({
+      ...doneJob,
+      endedAt: null,
+      exitCode: null,
+      pid: null,
+      status: "starting",
+    });
+    expect(probeExited.kind).toBe("recovered");
+    expect(probeExited.job.endedAt).not.toBeNull();
+    expect(probeExited.job.exitCode).toBe(0);
+
+    // Log file exists without .pid/.exit -> log_only
+    const logOnlyPath = revived.logPath("j-logonly");
+    await fs.writeFile(logOnlyPath, "early stdout\n", "utf8");
+    const probeLogOnly = await revived.probeStarting({
+      id: "j-logonly",
+      command: "echo hi",
+      cwd: "/tmp",
+      chatId: "c",
+      startedAt: 100,
+      endedAt: null,
+      exitCode: null,
+      pid: null,
+      logPath: logOnlyPath,
+      notified: false,
+      status: "starting",
+    });
+    expect(probeLogOnly.kind).toBe("log_only");
+    expect(await revived.readTail(probeLogOnly.job, 3000)).toContain("early stdout");
+
+    // Neither .exit, .pid, nor .log exists -> missing
+    const probeMissing = await revived.probeStarting({
+      id: "j-missing",
+      command: "echo nope",
+      cwd: "/tmp",
+      chatId: "c",
+      startedAt: 100,
+      endedAt: null,
+      exitCode: null,
+      pid: null,
+      logPath: revived.logPath("j-missing"),
+      notified: false,
+      status: "starting",
+    });
+    expect(probeMissing.kind).toBe("missing");
+    expect(probeMissing.job.endedAt).not.toBeNull();
+    expect(probeMissing.job.notified).toBe(true);
   });
 });
 

@@ -27,7 +27,7 @@ import type {
   WorkspaceSummary,
 } from "../server/contracts.js";
 import { createSession } from "../server/session.js";
-import { fakeShell } from "./fake-shell.js";
+import { fakeShell, type FakeShell } from "./fake-shell.js";
 
 const OWNER = "ou_owner";
 const CHAT = "chat_dm";
@@ -419,6 +419,7 @@ async function createBoundStack(opts: {
   deps?: Partial<SessionDeps>;
   agents?: AgentSummary[];
   initialReady?: boolean;
+  shell?: FakeShell;
 } = {}) {
   const persisted = opts.persisted ?? emptyState();
   if (opts.agentId !== null) {
@@ -439,7 +440,7 @@ async function createBoundStack(opts: {
     paseo.agents.set(a.id, a);
   }
   const feishu = new ControlledFeishu();
-  const shell = fakeShell();
+  const shell = opts.shell ?? fakeShell();
   const session = await createSession({
     ownerOpenId: OWNER,
     store,
@@ -1886,7 +1887,8 @@ describe("session executor acceptance T01-T30 & V4", () => {
 
     expect(await pConfirm).toEqual({ toast: { type: "error", content: "服务已关闭" } });
     expect(s.shell.started).toHaveLength(0);
-    expect(s.store.state.shellJobs).toHaveLength(0);
+    expect(s.store.state.shellJobs).toHaveLength(1);
+    expect(s.store.state.shellJobs[0]?.status).toBe("starting");
   });
 
   it("R4-1b: close() during inFlight save blocks dispatchSend, preserves clientMessageId, and avoids post-close followUpWait timers", async () => {
@@ -2591,123 +2593,231 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await s2Restart.session.close();
   });
 
-  it("R5-2: close() drains in-flight and dropped shellStart jobs to persisted shellJobs so restart keeps /shell log & kill working", async () => {
-    // Sub-case A: dangerous /shell confirmed -> shell.start is in flight when close() begins -> waits & persists job
-    const s = await createBoundStack();
-    await s.session.idle();
-    await s.session.handleText(incoming("/shell rm -rf tmp", "sh-r5-2a"));
-    const confirmId = s.store.state.shellPending!.id;
+  it("R6-1 (supersedes R5-2): /shell pre-persists starting job before spawn, close() never awaits shellStart, and restart recovers via pid/log or warns", async () => {
+    // Sub-case A: close() never blocks even when shell.start hangs indefinitely, while pre-persisted starting job is already on disk
+    const sHang = await createBoundStack();
+    await sHang.session.idle();
+    await sHang.session.handleText(incoming("/shell rm -rf tmp", "sh-r6-1a"));
+    const confirmHangId = sHang.store.state.shellPending!.id;
 
-    const startEntered = deferred<void>();
-    const startGate = deferred<ShellJob>();
-    s.shell.start = async () => {
-      startEntered.resolve();
-      return startGate.promise;
+    const hangEntered = deferred<void>();
+    sHang.shell.start = async () => {
+      hangEntered.resolve();
+      return new Promise<ShellJob>(() => {});
     };
-
-    const pConfirm = s.session.handleCardAction({
-      messageId: "c-r5-2a",
+    const pConfirmHang = sHang.session.handleCardAction({
+      messageId: "c-r6-1a",
       chatId: CHAT,
-      action: { action: "shell_confirm", id: confirmId },
+      action: { action: "shell_confirm", id: confirmHangId },
     });
-    await startEntered.promise;
+    await hangEntered.promise;
 
-    const closing = s.session.close();
-    startGate.resolve({
-      id: "job-r5-2a",
+    expect(sHang.store.state.shellJobs).toHaveLength(1);
+    expect(sHang.store.state.shellJobs[0]).toMatchObject({
       command: "rm -rf tmp",
       cwd: "/tmp/ws-a1",
-      chatId: CHAT,
-      startedAt: 100,
-      endedAt: null,
-      exitCode: null,
-      pid: 99123,
-      logPath: "/tmp/job-r5-2a.log",
-      notified: false,
-    });
-    await closing;
-    await pConfirm;
-
-    expect(s.store.state.shellJobs).toHaveLength(1);
-    expect(s.store.state.shellJobs[0]).toMatchObject({
-      id: "job-r5-2a",
-      pid: 99123,
-      logPath: "/tmp/job-r5-2a.log",
+      pid: null,
+      status: "starting",
     });
 
-    const sReopen = await createBoundStack({ persisted: s.store.state });
-    sReopen.shell.exit = { code: null, output: "r5-2-log-tail" };
-    const killedJobs: ShellJob[] = [];
-    sReopen.shell.kill = async (job) => {
-      killedJobs.push(job);
-      sReopen.shell.killed.push(job.id);
-    };
-    await sReopen.session.handleText(incoming("/shell log job-r5-2a", "sh-log-r52"));
-    await sReopen.session.idle();
-    expect(
-      sReopen.feishu.cards.some((c) => JSON.stringify(c.card).includes("r5-2-log-tail")),
-    ).toBe(true);
+    const t0 = Date.now();
+    await sHang.session.close();
+    expect(Date.now() - t0).toBeLessThan(200);
+    expect(await pConfirmHang).toEqual({ toast: { type: "loading", content: "正在执行…" } });
 
-    sReopen.shell.exit = null;
-    await sReopen.session.handleText(incoming("/shell kill job-r5-2a", "sh-kill-r52"));
-    await sReopen.session.idle();
-    expect(killedJobs.map((j) => j.pid)).toEqual([99123]);
-    await sReopen.session.close();
+    // Sub-case B: spawn succeeds with pid 99123, post-spawn save fails, close() runs -> disk keeps starting job -> restart recovers pid via .pid/.log for /shell log & kill
+    const sPostFail = await createBoundStack();
+    await sPostFail.session.idle();
+    await sPostFail.session.handleText(incoming("/shell rm -rf tmp", "sh-r6-1b"));
+    const confirmPostId = sPostFail.store.state.shellPending!.id;
 
-    // Sub-case B: plain /shell sleep 10 resolves effectDone(shellStart) while another step holds executor -> close() drops queued effectDone -> still persisted!
-    const s2 = await createBoundStack();
-    await s2.session.idle();
-    const s2StartEntered = deferred<void>();
-    const s2StartGate = deferred<ShellJob>();
-    s2.shell.start = async () => {
-      s2StartEntered.resolve();
-      return s2StartGate.promise;
-    };
-    const pPlain = s2.session.handleText(incoming("/shell sleep 10", "sh-r5-2b"));
-    await s2StartEntered.promise;
-
-    // Hold another step in ctx.save() so effectDone(shellStart) queues behind it and gets dropped by close()
-    const saveHoldEntered = deferred<void>();
-    const saveHoldGate = deferred<boolean>();
-    s2.store.saveBehavior = (next) => {
-      if (next.sendBehavior === "steer") {
-        saveHoldEntered.resolve();
-        return saveHoldGate.promise;
-      }
+    let startedJobId = "";
+    const spawned = deferred<void>();
+    let failPostSpawnSave = false;
+    sPostFail.store.saveBehavior = (next) => {
+      if (failPostSpawnSave && next.shellJobs.some((j) => j.pid === 99123)) return false;
       return true;
     };
-    const pHold = s2.session.handleText(incoming("/behavior steer", "sh-hold-r52"));
-    await saveHoldEntered.promise;
+    sPostFail.shell.start = async ({ id, command, cwd, chatId }) => {
+      startedJobId = id;
+      failPostSpawnSave = true;
+      spawned.resolve();
+      return {
+        id,
+        command,
+        cwd,
+        chatId,
+        startedAt: 100,
+        endedAt: null,
+        exitCode: null,
+        pid: 99123,
+        logPath: sPostFail.shell.logPath(id),
+        notified: false,
+        status: "running",
+      };
+    };
 
-    // Resolve shell.start while executor is still blocked inside /behavior steer save -> effectDone(shellStart) sits in queue
-    s2StartGate.resolve({
-      id: "job-r5-2b",
-      command: "sleep 10",
-      cwd: "/tmp/ws-a1",
+    const pConfirmPost = sPostFail.session.handleCardAction({
+      messageId: "c-r6-1b",
       chatId: CHAT,
-      startedAt: 200,
-      endedAt: null,
-      exitCode: null,
-      pid: 88456,
-      logPath: "/tmp/job-r5-2b.log",
-      notified: false,
+      action: { action: "shell_confirm", id: confirmPostId },
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await spawned.promise;
+    await sPostFail.session.idle();
+    await sPostFail.session.close();
+    await pConfirmPost;
 
-    // Prevent spurious follow-up save failure while closing
-    s2.store.saveBehavior = null;
-    const closing2 = s2.session.close();
-    saveHoldGate.resolve(true);
-    await closing2;
-    await pPlain;
-    await pHold;
-
-    expect(s2.store.state.shellJobs).toHaveLength(1);
-    expect(s2.store.state.shellJobs[0]).toMatchObject({
-      id: "job-r5-2b",
-      pid: 88456,
-      logPath: "/tmp/job-r5-2b.log",
+    expect(sPostFail.store.state.shellJobs[0]).toMatchObject({
+      id: startedJobId,
+      pid: null,
+      status: "starting",
     });
+
+    const reopenShell = fakeShell();
+    reopenShell.probeBehavior = async (job) => ({
+      kind: "recovered",
+      job: { ...job, pid: 99123, status: "running" },
+    });
+    reopenShell.exit = null;
+    reopenShell.readTail = async () => "r6-1-log-tail";
+    const killedJobs: ShellJob[] = [];
+    reopenShell.kill = async (job) => {
+      killedJobs.push(job);
+      reopenShell.killed.push(job.id);
+    };
+    const sReopen = await createBoundStack({ persisted: sPostFail.store.state, shell: reopenShell });
+    await sReopen.session.idle();
+
+    expect(sReopen.store.state.shellJobs[0]).toMatchObject({
+      id: startedJobId,
+      pid: 99123,
+      status: "running",
+    });
+
+    await sReopen.session.handleText(incoming(`/shell log ${startedJobId}`, "sh-log-r61b"));
+    await sReopen.session.idle();
+    expect(sReopen.feishu.cards.some((c) => JSON.stringify(c.card).includes("r6-1-log-tail"))).toBe(true);
+
+    await sReopen.session.handleText(incoming(`/shell kill ${startedJobId}`, "sh-kill-r61b"));
+    await sReopen.session.idle();
+    expect(killedJobs.map((j) => j.pid)).toEqual([99123]);
+    expect(sReopen.feishu.texts.at(-1)?.text).toContain("发送终止信号");
+    await sReopen.session.close();
+
+    // Sub-case C: restart log_only starting job (no .pid) -> user warned, /shell log works, /shell kill refuses cleanly without calling kill()
+    const logOnlyInit = emptyState();
+    logOnlyInit.binding = {
+      chatId: CHAT,
+      openId: OWNER,
+      agentId: "a1",
+      bindingRevision: 1,
+      pickerMessageId: null,
+      pickerRevision: 0,
+      pickerWorkspaceId: null,
+    };
+    logOnlyInit.shellJobs = [
+      {
+        id: "job-logonly",
+        command: "sleep 60",
+        cwd: "/tmp/ws-a1",
+        chatId: CHAT,
+        startedAt: 100,
+        endedAt: null,
+        exitCode: null,
+        pid: null,
+        logPath: "/tmp/job-logonly.log",
+        notified: false,
+        status: "starting",
+      },
+    ];
+    const logOnlyShell = fakeShell();
+    logOnlyShell.probeBehavior = async (job) => ({
+      kind: "log_only",
+      job: { ...job, status: "running" },
+    });
+    logOnlyShell.exit = null;
+    logOnlyShell.readTail = async () => "log-only-tail";
+    const sLogOnly = await createBoundStack({ persisted: logOnlyInit, shell: logOnlyShell });
+    await sLogOnly.session.idle();
+    expect(sLogOnly.feishu.texts.some((t) => t.text.includes("#job-logonly") && t.text.includes("PID"))).toBe(true);
+
+    await sLogOnly.session.handleText(incoming("/shell log job-logonly", "sh-log-only"));
+    await sLogOnly.session.idle();
+    expect(sLogOnly.feishu.cards.some((c) => JSON.stringify(c.card).includes("log-only-tail"))).toBe(true);
+
+    await sLogOnly.session.handleText(incoming("/shell kill job-logonly", "sh-kill-only"));
+    await sLogOnly.session.idle();
+    expect(logOnlyShell.killed).toHaveLength(0);
+    expect(sLogOnly.feishu.texts.at(-1)?.text).toContain("PID");
+    expect(sLogOnly.feishu.texts.at(-1)?.text).not.toContain("发送终止信号");
+    await sLogOnly.session.close();
+
+    // Sub-case D: restart missing starting job (no .exit/.pid/.log) -> marked ended/notified and warns user
+    const missingInit = emptyState();
+    missingInit.binding = logOnlyInit.binding;
+    missingInit.shellJobs = [
+      {
+        id: "job-missing",
+        command: "echo vanished",
+        cwd: "/tmp/ws-a1",
+        chatId: CHAT,
+        startedAt: 100,
+        endedAt: null,
+        exitCode: null,
+        pid: null,
+        logPath: "/tmp/job-missing.log",
+        notified: false,
+        status: "starting",
+      },
+    ];
+    const missingShell = fakeShell();
+    missingShell.probeBehavior = async (job) => ({
+      kind: "missing",
+      job: { ...job, endedAt: 500, exitCode: null, notified: true },
+    });
+    const sMissing = await createBoundStack({ persisted: missingInit, shell: missingShell });
+    await sMissing.session.idle();
+    expect(sMissing.store.state.shellJobs[0]?.endedAt).toBe(500);
+    expect(sMissing.store.state.shellJobs[0]?.notified).toBe(true);
+    expect(sMissing.feishu.texts.some((t) => t.text.includes("#job-missing") && t.text.includes("宿主机"))).toBe(true);
+    await sMissing.session.close();
+
+    // Sub-case E: pre-spawn ctx.save() fails -> never calls shell.start(), rolls back shellJobs (and shellPending)
+    const sPreFail = await createBoundStack();
+    await sPreFail.session.idle();
+    sPreFail.store.saveBehavior = (next) => !next.shellJobs.some((j) => j.status === "starting");
+    await sPreFail.session.handleText(incoming("/shell ls", "sh-prefail-plain"));
+    expect(sPreFail.shell.started).toHaveLength(0);
+    expect(sPreFail.store.state.shellJobs).toHaveLength(0);
+    expect(sPreFail.feishu.texts.at(-1)?.text).toContain("状态写盘失败");
+
+    sPreFail.store.saveBehavior = null;
+    await sPreFail.session.handleText(incoming("/shell rm -rf x", "sh-prefail-danger"));
+    const dangerId = sPreFail.store.state.shellPending!.id;
+    sPreFail.store.saveBehavior = (next) => !next.shellJobs.some((j) => j.status === "starting");
+    const preFailResp = await sPreFail.session.handleCardAction({
+      messageId: "c-prefail",
+      chatId: CHAT,
+      action: { action: "shell_confirm", id: dangerId },
+    });
+    await sPreFail.session.idle();
+    expect(preFailResp).toEqual({ toast: { type: "error", content: "状态写盘失败，请稍后重试" } });
+    expect(sPreFail.shell.started).toHaveLength(0);
+    expect(sPreFail.store.state.shellJobs).toHaveLength(0);
+    expect(sPreFail.store.state.shellPending?.id).toBe(dangerId);
+    await sPreFail.session.close();
+
+    // Sub-case F: shell.start() rejects -> removes starting job cleanly and notifies failure
+    const sRej = await createBoundStack();
+    await sRej.session.idle();
+    sRej.shell.start = async () => {
+      throw new Error("spawn ENOENT");
+    };
+    await sRej.session.handleText(incoming("/shell missing-bin", "sh-rej-f"));
+    await sRej.session.idle();
+    expect(sRej.store.state.shellJobs).toHaveLength(0);
+    expect(sRej.feishu.texts.at(-1)?.text).toContain("命令未能启动");
+    await sRej.session.close();
   });
 
   it("R5-3: seal_on_idle creates neutral final card and falls back to text when turn_started had no card before disconnect", async () => {
