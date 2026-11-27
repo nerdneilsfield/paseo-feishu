@@ -319,6 +319,7 @@ type EffectLabel =
   | { kind: "shellTail"; chatId: string; job: ShellJob; logNotified?: boolean }
   | { kind: "navCardSend"; chatId: string; generation: number }
   | { kind: "sendText"; chatId: string }
+  | { kind: "startupDirectNotice"; agentId: string; messageId: string; chatId: string; text: string }
   | { kind: "cardUpdate"; messageId: string };
 
 interface OpRecord {
@@ -2973,6 +2974,29 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return;
       }
 
+      case "startupDirectNotice": {
+        if (!outcome.ok) {
+          logErr(`startupDirectNotice to ${short(label.chatId)}`, outcome.error, [label.text]);
+          return;
+        }
+        if (state.closed || ctx.isClosed()) return;
+        let changed = false;
+        if (state.persisted.inFlight[label.agentId]?.id === label.messageId) {
+          delete state.persisted.inFlight[label.agentId];
+          changed = true;
+        }
+        if (state.persisted.deliveries[label.messageId]?.state === "claimed") {
+          state.persisted.deliveries[label.messageId] = { state: "unknown", at: now() };
+          changed = true;
+        }
+        if (changed) {
+          if (!(await ctx.save())) state.saveRetryPending = true;
+          if (ctx.isClosed()) return;
+        }
+        stepTail(ctx);
+        return;
+      }
+
       case "navCardSend": {
         if (outcome.ok && typeof outcome.value === "string") {
           rememberNavigation(outcome.value, label.chatId, label.generation);
@@ -4751,20 +4775,23 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         case "startup": {
           if (state.startupDone || state.closed || ctx.isClosed()) return;
           const possibleSentTexts: string[] = [];
-          const discardedDirectTexts: string[] = [];
+          const directNotices: Array<{ agentId: string; messageId: string; chatId: string; text: string }> = [];
+          let mutated = false;
           if (state.startupLeftovers.length > 0) {
             const notifyChat = state.persisted.binding?.chatId ?? "";
             for (const [agentId, item] of state.startupLeftovers) {
               const cur = state.persisted.inFlight[agentId];
               if (!cur || cur.id !== item.id) continue;
               if (cur.origin === "direct_immediate") {
-                // steer / interrupt 直发不转入普通队列，避免错过当前轮次或延迟到下一轮才发；丢弃并提示重发。
-                delete state.persisted.inFlight[agentId];
-                if (state.persisted.deliveries[cur.id]?.state === "claimed") {
-                  state.persisted.deliveries[cur.id] = { state: "rejected", at: now() };
-                }
+                // steer / interrupt 直发不转入普通队列，也不能断言未发出；先登记核对提示，送达后再删记录。
                 if (notifyChat) {
-                  discardedDirectTexts.push(cur.text);
+                  directNotices.push({ agentId, messageId: cur.id, chatId: notifyChat, text: cur.text });
+                } else {
+                  delete state.persisted.inFlight[agentId];
+                  if (state.persisted.deliveries[cur.id]?.state === "claimed") {
+                    state.persisted.deliveries[cur.id] = { state: "unknown", at: now() };
+                  }
+                  mutated = true;
                 }
               } else if (cur.clientMessageId) {
                 // 带稳定 clientMessageId 的记录由 Paseo MessageReceipts 幂等去重：重启安全放回队首。
@@ -4776,23 +4803,34 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
                   state.persisted.deliveries[cur.id] = { state: "accepted", at: now() };
                 }
                 delete state.persisted.inFlight[agentId];
+                mutated = true;
               } else {
                 // 无 clientMessageId 的旧版残留无法在 Paseo 去重：清理而不自动重发，提示核对。
                 delete state.persisted.inFlight[agentId];
+                mutated = true;
                 if (notifyChat) {
                   possibleSentTexts.push(cur.text);
                 }
               }
             }
-            if (!(await ctx.save())) state.saveRetryPending = true;
-            if (ctx.isClosed()) return;
-            for (const text of discardedDirectTexts) {
-              emitSendText(
-                ctx,
-                notifyChat,
-                `重启前的打断/插话消息未发出，请重发：「${text.replace(/\s+/g, " ").slice(0, 120)}」`,
-                [text],
-              );
+            if (mutated) {
+              if (!(await ctx.save())) state.saveRetryPending = true;
+              if (ctx.isClosed()) return;
+            }
+            for (const notice of directNotices) {
+              if (ctx.isClosed()) break;
+              const noticeText = `重启前的打断/插话消息可能已发出，也可能没有，请先在 Paseo 核对再决定是否重发：「${notice.text.replace(/\s+/g, " ").slice(0, 120)}」`;
+              ctx.effect({
+                opId: ctx.nextOpId(),
+                label: {
+                  kind: "startupDirectNotice",
+                  agentId: notice.agentId,
+                  messageId: notice.messageId,
+                  chatId: notice.chatId,
+                  text: notice.text,
+                },
+                run: () => feishu.sendText(notice.chatId, noticeText),
+              });
             }
             for (const text of possibleSentTexts) {
               emitSendText(

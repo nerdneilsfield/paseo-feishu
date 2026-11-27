@@ -3202,39 +3202,39 @@ describe("session executor acceptance T01-T30 & V4", () => {
     }
   });
 
-  it("R7-2: interrupt and steer inFlight records are discarded with retry prompt on restart instead of being queued onto later turns", async () => {
+  it("R7-2: interrupt and steer inFlight records warn without asserting unsent and delete only after notice delivery", async () => {
+    const promptPrefix = "重启前的打断/插话消息可能已发出，也可能没有，请先在 Paseo 核对再决定是否重发：「";
+
+    // Sub-case A: Paseo already received the in-flight interrupt/steer request before close() -> restart must not assert unsent
     for (const [mode, text, msgId] of [
       ["interrupt", "stop-now", "m-r7-2-int"],
       ["steer", "steer-hint", "m-r7-2-steer"],
     ] as const) {
+      const sendEntered = deferred<void>();
+      const sendGate = deferred<{ ok: true }>();
       const s = await createBoundStack({
         setupPaseo: (p) => {
+          p.receipts = new Map();
           p.readBehavior = async () => page({}, "r", "t1", true);
+          p.sendBehavior = async () => {
+            sendEntered.resolve();
+            return sendGate.promise;
+          };
         },
       });
       await s.session.idle();
       await s.session.handleText(incoming(`/behavior ${mode}`, `b-${msgId}`));
 
-      const saveEntered = deferred<void>();
-      const saveGate = deferred<boolean>();
-      s.store.saveBehavior = (next) => {
-        if (next.deliveries[msgId]?.state === "claimed") {
-          saveEntered.resolve();
-          return saveGate.promise;
-        }
-        return true;
-      };
       const pSend = s.session.handleText(incoming(text, msgId));
-      await saveEntered.promise;
+      await sendEntered.promise;
+      expect(s.sends).toHaveLength(1);
 
-      const closing = s.session.close();
-      saveGate.resolve(true);
-      await closing;
+      await s.session.close();
+      sendGate.resolve({ ok: true });
       await pSend;
-      expect(s.sends).toHaveLength(0);
-      expect(s.store.state.inFlight["a1"]).toBeDefined();
+      expect(s.store.state.inFlight["a1"]?.id).toBe(msgId);
 
-      // Restart with turn t1 STILL running: interrupt/steer must NOT enqueue or send, and must prompt user to resend
+      // Restart with turn t1 STILL running: prompt must tell user to verify in Paseo (never "未发出，请重发") and must not enqueue
       const sRestart = await createBoundStack({
         persisted: s.store.state,
         setupPaseo: (p) => {
@@ -3244,13 +3244,12 @@ describe("session executor acceptance T01-T30 & V4", () => {
       await sRestart.session.idle();
       expect(sRestart.store.state.inFlight["a1"]).toBeUndefined();
       expect(sRestart.store.state.queue["a1"]).toBeUndefined();
-      expect(sRestart.store.state.deliveries[msgId]?.state).toBe("rejected");
+      expect(sRestart.store.state.deliveries[msgId]?.state).toBe("unknown");
       expect(sRestart.sends).toHaveLength(0);
       expect(
-        sRestart.feishu.texts.some(
-          (t) => t.text.includes("重启前的打断/插话消息未发出，请重发") && t.text.includes(text),
-        ),
+        sRestart.feishu.texts.some((t) => t.text.includes(promptPrefix) && t.text.includes(text)),
       ).toBe(true);
+      expect(sRestart.feishu.texts.some((t) => t.text.includes("未发出，请重发"))).toBe(false);
 
       // Even after turn t1 completes, the discarded interrupt/steer must NEVER be sent onto a new turn
       sRestart.paseo.readBehavior = async () => page({});
@@ -3258,6 +3257,97 @@ describe("session executor acceptance T01-T30 & V4", () => {
       await sRestart.session.idle();
       expect(sRestart.sends).toHaveLength(0);
       await sRestart.session.close();
+    }
+
+    // Sub-case B: close during first restart BEFORE notice finishes delivering -> inFlight stays on disk -> next restart prompts again -> third restart does not
+    {
+      const s = await createBoundStack({
+        setupPaseo: (p) => {
+          p.readBehavior = async () => page({}, "r", "t1", true);
+        },
+      });
+      await s.session.idle();
+      await s.session.handleText(incoming("/behavior steer", "b-r7-2-close"));
+
+      const saveEntered = deferred<void>();
+      const saveGate = deferred<boolean>();
+      s.store.saveBehavior = (next) => {
+        if (next.deliveries["m-r7-2-close"]?.state === "claimed") {
+          saveEntered.resolve();
+          return saveGate.promise;
+        }
+        return true;
+      };
+      const pSend = s.session.handleText(incoming("steer-before-close", "m-r7-2-close"));
+      await saveEntered.promise;
+      const closing = s.session.close();
+      saveGate.resolve(true);
+      await closing;
+      await pSend;
+      expect(s.store.state.inFlight["a1"]?.id).toBe("m-r7-2-close");
+
+      const noticeEntered = deferred<void>();
+      const noticeGate = deferred<void>();
+      const sRestart1 = await createBoundStack({
+        persisted: s.store.state,
+        setupPaseo: (p) => {
+          p.readBehavior = async () => page({}, "r", "t1", true);
+        },
+        setupFeishu: (feishu) => {
+          feishu.sendText = async () => {
+            noticeEntered.resolve();
+            return noticeGate.promise;
+          };
+        },
+      });
+      await noticeEntered.promise;
+      await sRestart1.session.close();
+      noticeGate.resolve();
+
+      expect(sRestart1.store.state.inFlight["a1"]?.id).toBe("m-r7-2-close");
+
+      // Also if Feishu sendText throws during restart notice, inFlight stays on disk so subsequent restart retries
+      const sRestartFail = await createBoundStack({
+        persisted: sRestart1.store.state,
+        setupPaseo: (p) => {
+          p.readBehavior = async () => page({}, "r", "t1", true);
+        },
+        setupFeishu: (feishu) => {
+          feishu.sendText = async () => {
+            throw new Error("feishu temporary error");
+          };
+        },
+      });
+      await sRestartFail.session.idle();
+      expect(sRestartFail.store.state.inFlight["a1"]?.id).toBe("m-r7-2-close");
+      await sRestartFail.session.close();
+
+      const sRestart2 = await createBoundStack({
+        persisted: sRestartFail.store.state,
+        setupPaseo: (p) => {
+          p.readBehavior = async () => page({}, "r", "t1", true);
+        },
+      });
+      await sRestart2.session.idle();
+      expect(
+        sRestart2.feishu.texts.filter(
+          (t) => t.text.includes(promptPrefix) && t.text.includes("steer-before-close"),
+        ),
+      ).toHaveLength(1);
+      expect(sRestart2.store.state.inFlight["a1"]).toBeUndefined();
+      expect(sRestart2.store.state.queue["a1"]).toBeUndefined();
+      expect(sRestart2.store.state.deliveries["m-r7-2-close"]?.state).toBe("unknown");
+      await sRestart2.session.close();
+
+      const sRestart3 = await createBoundStack({
+        persisted: sRestart2.store.state,
+        setupPaseo: (p) => {
+          p.readBehavior = async () => page({}, "r", "t1", true);
+        },
+      });
+      await sRestart3.session.idle();
+      expect(sRestart3.feishu.texts.filter((t) => t.text.includes(promptPrefix))).toHaveLength(0);
+      await sRestart3.session.close();
     }
   });
 
