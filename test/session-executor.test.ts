@@ -2709,4 +2709,84 @@ describe("session executor acceptance T01-T30 & V4", () => {
       logPath: "/tmp/job-r5-2b.log",
     });
   });
+
+  it("R5-3: seal_on_idle creates neutral final card and falls back to text when turn_started had no card before disconnect", async () => {
+    // Sub-case A: turn_started -> disconnect before card exists -> reconnect idle snapshot -> sends new neutral card, still overwritable by real hookTurnEnded
+    let nowMs1 = 1_000;
+    const s1 = await createBoundStack({ deps: { timelineReadIntervalMs: 500, now: () => nowMs1 } });
+    await s1.session.idle();
+    expect(s1.feishu.cards).toHaveLength(0);
+
+    nowMs1 = 1_100;
+    s1.session.onTurnStarted("a1", "A1", "t-nocard");
+    s1.paseo.ready = false;
+    await s1.session.idle();
+    expect(s1.feishu.cards).toHaveLength(0);
+
+    s1.paseo.readBehavior = async () => ({
+      ...page({ agentId: "a1" }, "", "t-nocard", false),
+      entries: [
+        {
+          provider: "codex",
+          turnId: "t-nocard",
+          timestamp: "now",
+          seqStart: 1,
+          seqEnd: 1,
+          sourceSeqRanges: [],
+          collapsed: [],
+          item: { type: "assistant_message", text: "断线前完成的回答" },
+        },
+      ],
+    });
+    nowMs1 = 2_000;
+    s1.paseo.ready = true;
+    await vi.waitFor(() => expect(s1.feishu.cards).toHaveLength(1));
+    await s1.session.idle();
+    const neutralCard = JSON.stringify(s1.feishu.cards[0]!.card);
+    expect(neutralCard).toContain("已结束（状态待核对）");
+    expect(neutralCard).toContain("断线前完成的回答");
+    expect(s1.store.state.notified.some((n) => n.key === "a1:t-nocard")).toBe(false);
+
+    // Subsequent real hookTurnEnded updates the exact same card and emits real failure reminder
+    s1.session.onTurnEnded("a1", "A1", "t-nocard", { kind: "failed", error: { message: "late-fail" } });
+    await s1.session.idle();
+    expect(s1.feishu.cards).toHaveLength(1);
+    expect(JSON.stringify(s1.feishu.updates.at(-1))).toContain("失败");
+    expect(s1.feishu.texts.map((t) => t.text)).toEqual(["A1 · 失败：late-fail"]);
+    await s1.session.close();
+
+    // Sub-case B: card send rejects during cardless seal_on_idle -> falls back to plain text header + body
+    let nowMs2 = 1_000;
+    const s2 = await createBoundStack({ deps: { timelineReadIntervalMs: 500, now: () => nowMs2 } });
+    await s2.session.idle();
+    nowMs2 = 1_100;
+    s2.session.onTurnStarted("a1", "A1", "t-nocard-fb");
+    s2.paseo.ready = false;
+    await s2.session.idle();
+
+    s2.feishu.sendCardBehavior = async () => {
+      throw new Error("card API down");
+    };
+    s2.paseo.readBehavior = async () => ({
+      ...page({ agentId: "a1" }, "", "t-nocard-fb", false),
+      entries: [
+        {
+          provider: "codex",
+          turnId: "t-nocard-fb",
+          timestamp: "now",
+          seqStart: 1,
+          seqEnd: 1,
+          sourceSeqRanges: [],
+          collapsed: [],
+          item: { type: "assistant_message", text: "兜底正文" },
+        },
+      ],
+    });
+    nowMs2 = 2_000;
+    s2.paseo.ready = true;
+    await vi.waitFor(() => expect(s2.feishu.texts).toHaveLength(1));
+    expect(s2.feishu.texts[0]!.text).toContain("Agent A · 已结束（状态待核对）");
+    expect(s2.feishu.texts[0]!.text).toContain("兜底正文");
+    await s2.session.close();
+  });
 });

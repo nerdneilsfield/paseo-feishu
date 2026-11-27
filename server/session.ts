@@ -998,9 +998,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       const fin = turn.finalizePending;
       turn.finalizePending = null;
       turn.pendingView = null;
+      const fallbackHeader = fin.reminder ?? fin.fallbackHeader;
       const fallbackText =
-        fin.reminder !== undefined
-          ? `${fin.reminder}${fin.view.text ? `\n${fin.view.text}` : ""}`
+        fallbackHeader !== undefined
+          ? `${fallbackHeader}${fin.view.text ? `\n${fin.view.text}` : ""}`
           : undefined;
       if (turn.creationFailed) {
         if (fallbackText !== undefined) emitSendText(ctx, fin.chatId, fallbackText);
@@ -1099,11 +1100,17 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     turn: TurnCard,
     view: ReturnType<typeof buildFinalTurnView>["view"],
     reminder?: string,
+    fallbackHeader?: string,
   ): void {
     clearTurnCardDue(bound.agentId, bound.generation, turn.startedSeq);
     turn.sealed = true;
     turn.pendingView = null;
-    turn.finalizePending = { view, ...(reminder !== undefined ? { reminder } : {}), chatId: bound.chatId };
+    turn.finalizePending = {
+      view,
+      ...(reminder !== undefined ? { reminder } : {}),
+      ...(fallbackHeader !== undefined ? { fallbackHeader } : {}),
+      chatId: bound.chatId,
+    };
     drainTurnCardWrite(ctx, bound.agentId, bound.generation, bound.chatId, turn);
   }
 
@@ -3879,23 +3886,29 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           if (t.id !== null) bound.lastEndedTurnId = t.id;
           clearTurnCardDue(bound.agentId, bound.generation, t.startedSeq);
           // 快照见空闲只做中性收尾：绝不写死 completed，也不占用 notified 去重键（由真实 hookTurnEnded 定夺终态）。
-          if (t.messageId !== null || t.writingOpId !== null) {
-            const ts = now();
-            const proj = projectTurnView({
-              page,
-              turnId: t.id,
-              fallbackTitle: bound.title,
-              now: ts,
-            });
-            const neutralView: ReplyView = {
-              title: page.agent?.title ?? bound.title,
-              phase: "已结束（状态待核对）",
-              updatedAt: ts,
-              text: proj.text || t.view.text,
-              incomplete: true,
-            };
-            finalizeTurnCard(ctx, bound, t, neutralView, undefined);
-          }
+          // 即使此前尚未建卡也补发中性终卡（写卡失败时通过 fallbackHeader 退回纯文本提醒），避免无任何提示。
+          const ts = now();
+          const proj = projectTurnView({
+            page,
+            turnId: t.id,
+            fallbackTitle: bound.title,
+            now: ts,
+          });
+          const neutralView: ReplyView = {
+            title: page.agent?.title ?? bound.title,
+            phase: "已结束（状态待核对）",
+            updatedAt: ts,
+            text: proj.text || t.view.text,
+            incomplete: true,
+          };
+          finalizeTurnCard(
+            ctx,
+            bound,
+            t,
+            neutralView,
+            undefined,
+            `${neutralView.title} · 已结束（状态待核对）`,
+          );
         } else if (turnDecision === "backfill_id") {
           bound.turn!.id = activeId;
         } else if (turnDecision === "new_turn") {

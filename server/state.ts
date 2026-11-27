@@ -118,7 +118,7 @@ export interface TurnCard {
   writingOpId: OpId | null;
   lastWriteAt: number;
   pendingView: ReplyView | null;
-  finalizePending: { view: ReplyView; reminder?: string; chatId: string } | null;
+  finalizePending: { view: ReplyView; reminder?: string; fallbackHeader?: string; chatId: string } | null;
 }
 
 /** 无活跃回合命令与慢启动回执追踪（仅 3 字段）。 */
