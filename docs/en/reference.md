@@ -123,9 +123,11 @@ The card header turns orange when any part is degraded: unreadable daemon state,
 
 `queue` is not part of the upstream protocol: `activeTurnBehavior` only has `interrupt` and `steer`, and the desktop app's queue is its own in-memory frontend state. So the plugin owns this queue and persists it per agent in the state file, surviving a restart.
 
-One message leaves the queue per turn: each queued message gets its own turn, and the agent is never flooded. A failed send stays at the head and is retried when the next turn ends; a user's text is never silently dropped. Each agent is capped at 20 queued messages; a full queue is refused with a message rather than growing without bound.
+One message leaves the queue per turn: each queued message gets its own turn, and the agent is never flooded. Flushing runs as a serialized two-step pipeline (`precheck` -> two-phase `inFlight` persistence writing `unsent: true` first, rechecking connection state, then stripping `unsent` -> `dispatchSend`): read-only precheck failures never dequeue or write `inFlight`; `not_connected` on dispatch is guaranteed unsent so `inFlight` clears back to the queue head; `unknown` means the message may have been sent so `inFlight` clears without auto-resending (prompting the user to check Paseo); and `rejected` / `archived` / `not_found` clears `inFlight` with a user notice. Each agent is capped at 20 queued messages; a full queue is refused with a message rather than growing without bound.
 
-Any open pending permission or question on the bound agent counts as busy even if no turn is currently active (such as Codex plan approvals or async questions): in `queue` mode new text is enqueued, and the queue never flushes while a pending request remains open (because sending normal text to the daemon sets `clearPendingPermissions: true`). When the last pending request settles and the turn is idle, the queue advances automatically. On turn end, the queue advances only after deduplicating `turn_ended`. `interrupt` uses Paseo's native `activeTurnBehavior: "interrupt"`.
+Queue insertion, `/queue clear`, `/behavior` switches, and session switches report success only after durable disk persistence succeeds; if `save()` fails, in-memory state rolls back and the bot explicitly reports failure rather than falsely confirming.
+
+Any open pending permission or question on the bound agent (even when no turn is active, such as Codex plan approvals or async questions), as well as a short bounded `followUpWait` window after approving a plan or answering a question, counts as busy: in `queue` mode new text is enqueued, and the queue never flushes while a pending request remains open (because sending normal text to the daemon sets `clearPendingPermissions: true`). When the last pending request settles, the turn is idle, and the hold window clears, the queue advances automatically. `steer` merges into the active turn; `interrupt` uses Paseo's native `activeTurnBehavior: "interrupt"`. On turn end, the queue advances only after deduplicating `turn_ended`.
 
 **Running commands on the host.** `/shell` spawns its own process from the plugin. It does not go through Paseo and produces no agent turn. It exists for updating a plugin, upgrading the system, or restarting Paseo — none of which should require picking a session first.
 
@@ -178,7 +180,7 @@ Notifications go only to the currently bound agent. With no bound session, the p
 
 `<title>` is the agent's title. If the agent has none, it is the first 8 characters of the agent ID.
 
-**Live replies.** The plugin updates one card from public assistant messages, at most once per second. The final card shows up to 12,000 characters. If the card fails, a text notification carries the result. A late end event from the currently bound agent gets a separate text result with its turn ID, once; it does not change the current reply card. End events without a turn ID are ignored. Retired cards are not cached.
+**Live replies.** The plugin updates one card from public assistant messages, at most once per second. The final card shows up to 12,000 characters. If the card fails, a text notification carries the result. A late end event from the currently bound agent gets a separate text result with its turn ID, once; it does not change the current reply card. Retired cards are not cached. If an end event arrives with `turnId: null` while an active unsealed turn is running, it seals that turn and finalizes its reply card; otherwise it is ignored.
 
 The end-event payload no longer carries the conversation (Paseo 0.13 sends an empty `timeline`). The final answer is read back by `turnId` through `context.paseo.agents.ref(...).timeline.refetch`, paging backwards at most 10 pages of 100 entries. A turn longer than that yields only the tail of its answer. If the read fails, the notification is sent without body text.
 
@@ -198,12 +200,12 @@ The end-event payload no longer carries the conversation (Paseo 0.13 sends an em
 When you click an action button, option button, or submit a Card 2.0 question form, the plugin:
 
 1. Checks that the card `chatId` matches the active binding and validates the short token and (for forms) submitted `formValue` fields (rotating the token via `updateCard` on validation error).
-2. Reads the agent's pending list once; if already absent, marks the request "resolved_elsewhere" and reports "该请求已处理".
-3. Submits the full `AgentPermissionResponse` (including `selectedActionId` or `updatedInput.answers` keyed by `q.header`).
-4. Polls `refresh()` with short backoff retries to confirm the request leaves `pendingPermissions` (handling async providers cleanly).
-5. Updates the card to its terminal state ("已允许", "已拒绝", or "已回答：…"), persists `decidedPermissions`, and advances the queue if the turn is idle and no pending requests remain.
+2. Reads the agent's pending list once; if already absent, marks the request `resolved_elsewhere` and reports "该请求已处理".
+3. On modern daemons advertising `features.ownedSubscriptions`, calls `DaemonClient.respondToPermissionAndWait` with the full `AgentPermissionResponse` (`selectedActionId` or `updatedInput.answers` keyed by `q.header`) and waits up to 5 seconds for the directed `agent_permission_resolved` ack; only that directed ack produces a definite terminal card ("已允许", "已拒绝", or "已回答：…").
+4. If `respondToPermissionAndWait` times out/errors or on older daemons without `ownedSubscriptions` (falling back to short-backoff `refresh()` checks), when the request leaves `pendingPermissions` without a directed ack—including partial domain events such as OpenCode emitting only `{ behavior: "allow" }`—the plugin never guesses the answer and records the neutral `unconfirmed` state ("请求已处理，结果待核对").
+5. Persists `decidedPermissions`, arms a short `followUpWait` on non-deny plan or question resolutions so queued messages do not race ahead of the follow-up turn launch, and advances the queue once the turn is idle and unblocked.
 
-Repeated clicks on the same request submit once. If step 4 still sees the request pending after retries, the bot replies "审批未成功（failed）…" without recording it as decided, so you can verify in Paseo before retrying.
+Repeated clicks on the same request submit once. If step 4 still sees the request pending, the bot replies "审批未成功（failed）…" without recording it as decided, so you can verify in Paseo before retrying.
 
 ## State file
 
@@ -211,10 +213,15 @@ The default path is `~/.paseo/plugins-data/paseo-feishu/state.json`, with mode `
 
 | Field | Contents | Limit |
 | --- | --- | --- |
-| `binding` | The bound agent ID, chat ID, user open_id, binding revision, and the message ID of the picker card | 1 entry |
+| `binding` | Bound agent ID, chat ID, user open_id, binding revision, picker card message ID/revision, and expanded workspace ID | 1 entry |
 | `deliveries` | Handled message IDs with a state: `claimed`, `accepted`, `rejected`, or `unknown` | Last 500 inserted |
 | `notified` | Idempotency keys of sent notifications | Last 500 inserted |
-| `decidedPermissions` | Handled permission/question request IDs with a result: `allow`, `deny`, `answered`, or `resolved_elsewhere` | Last 500 inserted |
+| `decidedPermissions` | Handled permission/question request IDs with a result: `allow`, `deny`, `answered`, `resolved_elsewhere`, or `unconfirmed` | Last 500 inserted |
+| `queue` | Per-agent FIFO queue of messages waiting for turn completion | 20 per agent |
+| `inFlight` | Per-agent currently dispatching queue head (phase 1 persists `unsent: true`, stripped before dispatch) | At most 1 per agent |
+| `sendBehavior` | Busy-time dispatch behavior (`queue`, `steer`, or `interrupt`) | 1 value |
+| `shellJobs` | Persisted detached `/shell` background job records | Active/recent job records |
+| `shellPending` | Pending dangerous `/shell` confirmation (locking creation-time `cwd` and expiration) | At most 1 entry |
 
 The file does not store conversation content, passwords, or the App Secret.
 
@@ -247,17 +254,21 @@ To investigate a missing reply, send `/status` in private chat, then rerun `pase
 
 ## Lifecycle
 
-- At startup, the plugin starts the Paseo connection without waiting for it, loads the state file, and then starts the Feishu/Lark long connection. A Paseo connection failure is only logged, and the Feishu/Lark connection still starts. The SDK reconnects to Paseo automatically, and until it connects, messages get "Paseo 未连接，消息未发送".
+- At startup, the plugin initiates the Paseo connection without waiting for it, loads the state file, and boots the serial executor with `startup` placed at the head of its event queue. Under the `startupDone` gate (blocking inbound handling and queue advances until startup finishes), any persisted `inFlight` entry marked `unsent: true` is silently restored to `queue[0]`, while legacy/unmarked `inFlight` entries are cleared without resending alongside a notice asking the user to check Paseo; only then does `channel.start` open the Feishu/Lark long connection. A Paseo connection failure is only logged and still allows the Feishu/Lark connection to start; the SDK reconnects automatically, and messages arriving before connection receive "Paseo 未连接，消息未发送".
 - If loading the state file fails, including when the file is corrupt, the Feishu/Lark connection does not start and the plugin stays idle.
-- When the plugin stops, it closes the Feishu/Lark connection, the session handler, and the Paseo connection in parallel. The host enforces its stop deadline.
+- When the plugin stops, it runs `channel.stop()` in parallel with ordered backend teardown: `session.close()` runs first (clearing timers, unsubscribing Paseo listeners, resolving pending card/text callbacks with shutdown feedback, and awaiting `executor.close()` to drain the active step and in-flight effects) before `paseo.close()` (`api.dispose()` then `daemonClient.close()`). The host enforces its stop deadline.
 - The plugin never creates, archives, detaches, or stops an agent. Stopping the plugin does not affect running agents.
 
 ## Known limits
 
 - One daemon, one bot, one authorized user, private chat only.
 - Text input only.
-- Messages sent while Paseo is disconnected are neither queued nor resent.
+- Messages sent while Paseo is disconnected are neither queued nor resent (existing persisted `queue` items stay intact and resume after reconnect).
 - Failed notifications are not retried.
 - Deduplication and idempotency records keep the newest 500 entries each.
+- Upstream limit 1 (no cross-client atomic send-if-idle): Paseo provides no atomic "send only if idle" operation; between read-only `precheck` seeing idle and `handle.send()` reaching the daemon, another client (such as Paseo Desktop) can start a turn concurrently.
+- Upstream limit 2 (unresolvable transport `unknown` outcomes): if `handle.send()` or permission submission hits `unknown` on disconnect or timeout after dispatch may have occurred, the plugin cannot tell whether the daemon received it, so it clears `inFlight` without resending (or settles permissions as `unconfirmed`) and asks the user to verify in Paseo rather than risking duplicates.
+- Upstream limit 3 (slow or absent follow-up launch after plan/question approval): Paseo gives no atomic promise of whether/when a follow-up turn starts after approving a plan or answering a question, and desktop approvals only broadcast domain events with no directed ack; the plugin uses a bounded `followUpWait` hold window, so an unusually slow launch beyond that window can still overlap with queued auto-advance.
+- Upstream limit 4 (ambiguous domain events and phase-2 crash window): providers such as OpenCode may emit domain resolution events with only `{ behavior: "allow" }` and no action ID or answers, forcing neutral `unconfirmed` without a directed ack; likewise, if the process crashes *after* stripping `unsent: true` and invoking `handle.send()` but *before* persisting the send outcome, startup cannot verify dispatch and must clear `inFlight` with a warning rather than resending.
 - Dependency versions are not pinned. An upstream breaking change can make the plugin fail to load or run, and the plugin then needs an update.
-- Not yet verified against a real Feishu/Lark app: the long connection, card rendering (including Card 2.0 `form` / `select_static` / `multi_select_static` / `input`), button/form callbacks, the 3-second callback limit, and real message delivery. Not yet verified on a real daemon: the `turn_ended`, permission/question, and archive hooks firing, sending a message to an agent, submitting approvals/answers, and connecting with a password.
+- Not yet verified against a real Feishu/Lark app: the long connection, card rendering (including Card 2.0 `form` / `select_static` / `multi_select_static` / `input`), button/form callbacks, the 3-second callback limit, and real message delivery. Not yet verified on a real daemon: `turn_ended`, permission/question, and archive hooks firing, sending messages to an agent, `respondToPermissionAndWait` directed acks and form answer submission, and connecting with a password.

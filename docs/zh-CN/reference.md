@@ -121,9 +121,11 @@
 
 `queue` 不是上游协议里的概念：`activeTurnBehavior` 只有 `interrupt` 和 `steer`，桌面端的排队是它自己的前端内存状态。所以这里的队列由插件管理，并按 agent 持久化在状态文件里，重启不丢。
 
-队列一轮只推一条：每条排队的消息都由一个独立轮次承接，也避免一次塞满 agent。推送失败就留在队首，下一条轮次结束再试，不静默丢弃用户的输入。每个 agent 上限 20 条，满了会拒绝并提示，而不是无限堆积。
+队列一轮只推一条：每条排队的消息都由一个独立轮次承接，也避免一次塞满 agent。推送采取“只读预检（`precheck`）→ 两阶段持久化 `inFlight`（先写 `unsent: true` 再复核连接并剥离标记）→ 真正派发（`dispatchSend`）”两步串行推进：预检失败绝不写出队也不写入 `inFlight`；派发返回 `not_connected` 时确定未发出，清理 `inFlight` 并退回队首等待重连或下次推进；派发返回 `unknown` 时可能已发出，清理 `inFlight` 且绝不自动重发（提示用户到 Paseo 核对）；`rejected` / `archived` / `not_found` 时清理 `inFlight` 并提示用户。每个 agent 队列上限 20 条，满了会拒绝并提示，而不是无限堆积。
 
-只要绑定会话还存在未处理的审批或提问请求（即便当前没有活跃轮次，例如 Codex 计划审阅或异步提问），会话即视为“忙”：`queue` 模式下的新文字会入队，并且队列不会在待处理请求结束前出队（因为向 daemon 发送普通消息会自动清掉待处理权限）；当最后一个待处理请求落定且回合已空闲时，队列会自动推进下一条。队列在本轮结束、且该轮通知已去重之后也会推进——重复的 `turn_ended` 不该重复推进队列。`interrupt` 模式直接使用 Paseo 原生的 `activeTurnBehavior: "interrupt"`。
+入队、`/queue clear`、`/behavior` 切换与绑定切换均在关键状态写盘成功后再向用户确认；若写盘失败则回滚内存状态并明确提示失败，绝不谎报已排队、已清空或已切换。
+
+只要绑定会话还存在未处理的审批或提问请求（即便当前没有活跃轮次，例如 Codex 计划审阅或异步提问），或在批准计划、回答提问后处于短暂的跟进轮启动等待窗口（`followUpWait`），会话即视为“忙”：`queue` 模式下的新文字会入队，并且队列不会在待处理请求结束前出队（因为向 daemon 发送普通消息会自动清掉待处理权限）；当最后一个待处理请求落定、回合空闲且不再阻塞时，队列会自动推进下一条。`steer` 模式将新消息直接并入当前活跃轮次；`interrupt` 模式直接使用 Paseo 原生的 `activeTurnBehavior: "interrupt"`。队列在本轮结束、且该轮通知已去重之后推进——重复的 `turn_ended` 不会重复推进队列。
 
 **在宿主机上跑命令。** `/shell` 走的是插件自己开的进程，不经过 Paseo，也不产生 agent 轮次。用它更新插件、更新系统、重启 Paseo 这类事，不必先找一个会话。
 
@@ -176,7 +178,7 @@
 
 `<标题>` 取 agent 的标题；没有标题时取 agent ID 的前 8 位。
 
-**动态回复。** 公开助手消息更新在同一张卡上，每秒最多更新一次；最终正文最多 12000 字符。卡片操作失败时用文字通知交付结果。当前绑定 agent 的旧轮结束事件迟到时，另发一条带轮次号的文字结果并去重，不改当前回复卡片。不缓存旧卡片；没有轮次 ID 的结束事件直接忽略。
+**动态回复。** 公开助手消息更新在同一张卡上，每秒最多更新一次；最终正文最多 12000 字符。卡片操作失败时用文字通知交付结果。当前绑定 agent 的旧轮结束事件迟到时，另发一条带轮次号的文字结果并去重，不改当前回复卡片。不缓存已退场旧卡片。若结束事件未带轮次 ID（`turnId: null`），当且仅当当前存在活跃且未封口的轮次时，会将其封口并定稿收尾卡片，否则忽略。
 
 结束事件不再携带对话内容（Paseo 0.13 起 `timeline` 恒为空）。最终答复按 `turnId` 通过 `context.paseo.agents.ref(...).timeline.refetch` 向前翻页回读，最多 10 页、每页 100 条；更长的轮次只取到答复的尾部。回读失败时通知照发，只是没有正文。
 
@@ -195,13 +197,13 @@
 
 点击动作按钮、单选按钮，或提交 Card 2.0 表单后：
 
-1. 插件校验卡片所属聊天与当前绑定是否匹配，按短 token 查找开放请求，对表单答案做服务端校验（未通过则换新 token 并刷新卡片）。
-2. 提交前先向 Paseo 查询一次待处理列表；不在列表里则标为“已在 Paseo 处理”。
-3. 向 Paseo 提交 `AgentPermissionResponse`（含 `selectedActionId` 或按 `question.header` 索引的 `updatedInput.answers`）。
-4. 对提交后做短退避多次 `refresh()`（适配 OpenCode / Claude plan 等异步释放 pending 的 provider），确认请求已离开待处理列表。
-5. 把卡片更新为终态（“已允许”“已拒绝”“已回答：…”），保存 `decidedPermissions`；若此时会话空闲且队列非空，推进下一条排队消息。
+1. 插件校验卡片所属聊天与当前绑定是否匹配，按短 token 查找开放请求，对表单答案做服务端校验（未通过则换新 token 并通过 `updateCard` 刷新卡片）。
+2. 提交前先向 Paseo 查询一次待处理列表；不在列表里则标为 `resolved_elsewhere` 并回复“该请求已处理”。
+3. 若 daemon 支持 `ownedSubscriptions` 定向回执，调用 `DaemonClient.respondToPermissionAndWait` 提交 `AgentPermissionResponse`（含 `selectedActionId` 或按 `question.header` 索引的 `updatedInput.answers`）并等待 daemon 定向回发 `agent_permission_resolved`（超时上限 5 秒）；仅收到确认回执时判定明确成功并把卡片写成“已允许”“已拒绝”“已回答：…”。
+4. 若 `respondToPermissionAndWait` 超时或连接于不支持 `ownedSubscriptions` 的旧版 daemon（回退为提交后短退避 `refresh()` 核实），请求若已离开 `pendingPermissions`（包括 OpenCode 等仅发送不含详细答案的 `{ behavior: "allow" }` 领域事件时）也不猜测答案，而是统一写入中性终态 `unconfirmed`（“请求已处理，结果待核对”）。
+5. 保存 `decidedPermissions`；若属非拒绝的计划审阅或提问应答，武装短暂的 `followUpWait` 以避免在后续跟进轮启动前误出队，待会话真正空闲且无阻塞请求后再推进下一条排队消息。
 
-同一请求的重复点击只提交一次。第 4 步重试后发现请求仍待处理时，回复“审批未成功（failed）…”，并且不释放成已处理；确认失败不写入 `decidedPermissions`，请核对后再决定是否重试。
+同一请求的重复点击只提交一次。第 4 步核实发现请求仍处于待处理列表时，回复“审批未成功（failed）…”而不写入 `decidedPermissions`，请核对后再决定是否重试。
 
 ## 状态文件
 
@@ -209,10 +211,15 @@
 
 | 字段 | 内容 | 上限 |
 | --- | --- | --- |
-| `binding` | 当前绑定的 agent ID、飞书会话 ID、用户 open_id、版本号、会话选择卡的消息 ID | 1 条 |
+| `binding` | 当前绑定的 agent ID、飞书会话 ID、用户 open_id、绑定版本号、选择卡消息 ID/版本号与当前展开的 workspace | 1 条 |
 | `deliveries` | 已处理的消息 ID 及状态（`claimed`、`accepted`、`rejected`、`unknown`） | 最近插入的 500 条 |
 | `notified` | 已发送通知的幂等键 | 最近插入的 500 条 |
-| `decidedPermissions` | 已处理的权限/提问请求 ID 及结果（`allow`、`deny`、`answered`、`resolved_elsewhere`） | 最近插入的 500 条 |
+| `decidedPermissions` | 已处理的权限/提问请求 ID 及结果（`allow`、`deny`、`answered`、`resolved_elsewhere`、`unconfirmed`） | 最近插入的 500 条 |
+| `queue` | 按 agentId 分组的排队消息 FIFO 队列 | 每个 agent 20 条 |
+| `inFlight` | 按 agentId 分组的在途排队消息（第 1 阶段持久化带 `unsent: true`，发送前剥离） | 每个 agent 至多 1 条 |
+| `sendBehavior` | 忙时发送方式（`queue`、`steer`、`interrupt`） | 1 项 |
+| `shellJobs` | 持久化跟进的后台 `/shell` 任务列表 | 按需保留任务记录 |
+| `shellPending` | 等待二次确认的危险 `/shell` 命令（含创建时 `cwd` 与过期时间） | 至多 1 条 |
 
 状态文件不保存对话内容、密码或 App Secret。
 
@@ -245,17 +252,21 @@
 
 ## 生命周期
 
-- 插件启动时先发起 Paseo 连接（不等待结果），读取状态文件，然后启动飞书长连接。Paseo 连接失败只写日志，飞书照常启动；连接由 SDK 自动重连，连上之前消息会收到“Paseo 未连接，消息未发送”。
+- 插件启动时先非阻塞发起 Paseo 连接，随后加载状态文件；进入串行执行器后，以 `startup` 作为队列首事件执行启动门禁（`startupDone` 置位前不处理来信、不出队）：将持久化的 `inFlight` 中带 `unsent: true` 的确定未发出条目无提示放回队首，对不带 `unsent` 的残留 `inFlight` 条目做清理而不重发并提示用户到 Paseo 核对。完成恢复后再启动飞书长连接。Paseo 连接失败只写日志，飞书照常启动；连接由 SDK 自动重连，连上之前消息会收到“Paseo 未连接，消息未发送”。
 - 状态文件读取失败（含文件损坏）时，飞书长连接不会启动，插件保持空载。
-- 插件停止时，同时关闭飞书连接、会话处理和 Paseo 连接。停止预算约 4 秒，超时则被宿主强制结束。
+- 插件停止时并行停止飞书长连接与后端清理，且后端严格按顺序关闭：先调用 `session.close()`（取消计时器、解绑监听、以关闭提示释放所有未完成文字回调与卡片回调，并等待 `executor.close()` 排空当前步与在途异步副作用），再调用 `paseo.close()`（先 `api.dispose()` 后 `daemonClient.close()`）。停止预算约 4 秒，超时则被宿主强制结束。
 - 插件不会创建、归档、分离或停止任何 agent，停止插件也不影响正在运行的 agent。
 
 ## 已知限制
 
 - 仅支持一个 daemon、一个飞书机器人、一个授权用户，仅私聊。
 - 仅支持文字消息输入。
-- Paseo 断开期间的消息不排队、不补发。
+- Paseo 断开期间新发的消息不自动入队、不补发（断线前已持久化在 `queue` 中的消息仍保留，重连后恢复推进）。
 - 通知发送失败不重试。
 - 去重与幂等记录各保留最近插入的 500 条。
+- 上游边界一（跨端竞争，无原子空闲直发）：Paseo 没有“仅当空闲时才发送”的原子发送接口，`precheck` 看到空闲后到 `handle.send()` 落到 daemon 之间，其他客户端（例如桌面端）可能同时开启新轮次，插件只能做最大努力预检而无法跨端互斥。
+- 上游边界二（`unknown` 发送结果不可消除）：`handle.send()` 或定向权限应答在断线或超时后落入 `unknown` 时，插件无法事后区分请求究竟已送达 daemon 还是在半途丢失，只能清掉 `inFlight` 并提示用户到 Paseo 核对，绝不盲目重发，避免重复执行。
+- 上游边界三（计划/提问批准后的慢启动跟进）：上游不会对批准计划或外部回答后“是否以及何时启动 follow-up 回合”给出原子承诺，桌面端应答也只有领域事件通知而无定向回执；插件使用有界的 `followUpWait` 等待窗口吸收常见启动延迟，但极端慢启动超出窗口后仍可能与 queued 消息的自动推进竞争。
+- 上游边界四（残缺领域事件与第 2 阶段崩溃窗）：部分 provider（如 OpenCode）的权限解决领域事件只携带 `{ behavior: "allow" }` 而缺失动作 ID 或表单答案，缺乏定向回执时只能落定为中性 `unconfirmed`；此外若进程在剥离 `unsent: true` 并调用 `handle.send()` 之后、发送结果写盘之前崩溃，重启后的 `startup` 门禁无法确认该条是否已发出，只能清理 `inFlight` 并提醒核对，不能自动重发。
 - 依赖版本不锁定。上游的破坏性更新会让插件在加载或运行时失败，此时需要更新插件。
-- 以下环节尚未用真实飞书应用验证：长连接、卡片渲染（含 Card 2.0 `form` / `select_static` / `multi_select_static` / `input` 控件）与按钮/表单回传、3 秒回调时限、真实消息收发。以下环节尚未在真实 daemon 上验证：`turn_ended` 与全量审批/提问/归档 hook 触发、向 agent 发送消息、提交审批与表单答案、带密码的连接。
+- 以下环节尚未用真实飞书应用验证：长连接、卡片渲染（含 Card 2.0 `form` / `select_static` / `multi_select_static` / `input` 控件）与按钮/表单回传、3 秒回调时限、真实消息收发。以下环节尚未在真实 daemon 上验证：`turn_ended` 与全量审批/提问/归档 hook 触发、向 agent 发送消息、通过 `respondToPermissionAndWait` 定向回执与表单提交应答、带密码的连接。
