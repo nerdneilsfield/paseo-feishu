@@ -258,6 +258,25 @@ describe("state machine pure helpers", () => {
     expect(classifySnapshotTurn(state, bound, null, true, 10)).toBe("ignore_stale_turn");
     expect(classifySnapshotTurn(state, bound, null, true, 11)).toBe("new_turn");
     expect(classifyTurnStart(state, bound, "t-3")).toBe("new_turn");
+
+    // 迟到旧快照（snapshotStartedSeq < bound.turn.startedSeq）不得把未封口活跃回合切回未标记结束的旧 turnId
+    bound.turn = {
+      id: "t-4",
+      sealed: false,
+      messageId: null,
+      creationFailed: false,
+      startedSeq: 20,
+      startedAt: 20,
+      view: { title: "A1", phase: "处理中", updatedAt: 20, text: "", incomplete: false },
+      writingOpId: null,
+      lastWriteAt: -Infinity,
+      pendingView: null,
+      finalizePending: null,
+    };
+    bound.lastEndedTurnId = "t-2";
+    expect(classifySnapshotTurn(state, bound, "t-unseen-old", true, 19)).toBe("ignore_stale_turn");
+    expect(classifySnapshotTurn(state, bound, null, false, 19)).toBe("ignore_stale_turn");
+    expect(classifySnapshotTurn(state, bound, "t-4", true, 19)).toBe("keep_current");
   });
 
   it("canSwitchVerifyProceed compares archivedAtSeq strictly against verifyStartedSeq", () => {

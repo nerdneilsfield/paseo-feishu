@@ -418,4 +418,75 @@ describe("live replies lifecycle through serial executor", () => {
     expect(latest).not.toContain("正在使用工具");
     await t.session.close();
   });
+
+  it("a new turn invalidates an old snapshot; an unidentified start cannot reopen the sealed turn", async () => {
+    const established = deferred<void>();
+    const gate = deferred<TimelinePage>();
+    const t = await setupSession({ readyPromise: established.promise });
+    t.read.mockReturnValueOnce(gate.promise);
+
+    established.resolve();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(t.read).toHaveBeenCalledTimes(1);
+
+    // 紧接着新回合启动（旧快照在途期间，旧回合 t 未记为结束）
+    t.session.onTurnStarted("a", "会话", "new");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const nextSnap = page("新一轮", {
+      agent: { title: "会话", status: "running", activeTurn: { turnId: "new" } } as TimelinePage["agent"],
+      entries: [
+        {
+          provider: "codex",
+          turnId: "new",
+          timestamp: "now",
+          seqStart: 2,
+          seqEnd: 2,
+          sourceSeqRanges: [],
+          collapsed: [],
+          item: { type: "assistant_message", text: "新一轮" },
+        },
+      ],
+    });
+    t.read.mockResolvedValue(nextSnap);
+
+    // 迟到的旧快照返回旧回合 t（内容“旧一轮”）：不得替换当前活跃回合卡片
+    gate.resolve(page("旧一轮"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(JSON.stringify(t.feishu.sendCard.mock.calls)).not.toContain("旧一轮");
+
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(JSON.stringify(t.feishu.sendCard.mock.calls)).toContain("新一轮");
+    expect(JSON.stringify(t.feishu.sendCard.mock.calls)).not.toContain("旧一轮");
+
+    // 正常封口后再来匿名 turn_started(null)：不得重开已封口回合
+    t.read.mockResolvedValue(
+      page("最终答案", {
+        agent: { title: "会话", status: "idle" } as TimelinePage["agent"],
+        entries: [
+          {
+            provider: "codex",
+            turnId: "new",
+            timestamp: "now",
+            seqStart: 3,
+            seqEnd: 3,
+            sourceSeqRanges: [],
+            collapsed: [],
+            item: { type: "assistant_message", text: "最终答案" },
+          },
+        ],
+      }),
+    );
+    t.session.onTurnEnded("a", "会话", "new", { kind: "completed" });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1))).toContain("最终答案");
+
+    t.session.onTurnStarted("a", "会话", null);
+    t.event({ type: "turn_started", provider: "codex" });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1))).toContain("最终答案");
+    await t.session.close();
+  });
 });

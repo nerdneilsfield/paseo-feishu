@@ -3829,7 +3829,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           }
         }
 
-        if (bound.turn && !bound.turn.sealed && turnDecision !== "ignore_stale_turn") {
+        if (
+          bound.turn &&
+          !bound.turn.sealed &&
+          (turnDecision === "new_turn" || turnDecision === "backfill_id" || turnDecision === "keep_current")
+        ) {
           bound.turn.view = projectTurnView({
             page,
             turnId: bound.turn.id,

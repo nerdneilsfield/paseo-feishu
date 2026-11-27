@@ -467,6 +467,12 @@ export function classifySnapshotTurn(
   agentIsRunning: boolean,
   snapshotStartedSeq: number,
 ): SnapshotTurnDecision {
+  if (bound.turn && !bound.turn.sealed && snapshotStartedSeq < bound.turn.startedSeq) {
+    if (agentIsRunning && bound.turn.id !== null && activeTurnId === bound.turn.id) {
+      return "keep_current";
+    }
+    return "ignore_stale_turn";
+  }
   if (!agentIsRunning) {
     if (bound.turn && !bound.turn.sealed && bound.turn.startedSeq <= snapshotStartedSeq) {
       return "seal_on_idle";
