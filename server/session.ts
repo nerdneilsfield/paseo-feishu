@@ -2104,6 +2104,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         behavior: explicitBehavior ?? "interrupt",
         at: ts,
         clientMessageId: msg.messageId,
+        origin: "direct_immediate",
       };
       ops.inFlightSend = {
         opId,
@@ -2236,6 +2237,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       behavior: "steer",
       at: ts,
       clientMessageId: msg.messageId,
+      origin: "queue",
     };
     bound.sent = { opId, armedAtSeq: state.eventSeq, sendSettledSeq: null };
     ops.inFlightSend = {
@@ -3518,6 +3520,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         const inFlightItem: PersistedInFlight = {
           ...toQueuedMessage(item),
           clientMessageId: item.id,
+          origin: "queue",
         };
         state.persisted.inFlight[label.agentId] = inFlightItem;
         const ok1 = await ctx.save();
@@ -4729,12 +4732,22 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         case "startup": {
           if (state.startupDone || state.closed || ctx.isClosed()) return;
           const possibleSentTexts: string[] = [];
+          const discardedDirectTexts: string[] = [];
           if (state.startupLeftovers.length > 0) {
             const notifyChat = state.persisted.binding?.chatId ?? "";
             for (const [agentId, item] of state.startupLeftovers) {
               const cur = state.persisted.inFlight[agentId];
               if (!cur || cur.id !== item.id) continue;
-              if (item.clientMessageId) {
+              if (cur.origin === "direct_immediate") {
+                // steer / interrupt 直发不转入普通队列，避免错过当前轮次或延迟到下一轮才发；丢弃并提示重发。
+                delete state.persisted.inFlight[agentId];
+                if (state.persisted.deliveries[cur.id]?.state === "claimed") {
+                  state.persisted.deliveries[cur.id] = { state: "rejected", at: now() };
+                }
+                if (notifyChat) {
+                  discardedDirectTexts.push(cur.text);
+                }
+              } else if (cur.clientMessageId) {
                 // 带稳定 clientMessageId 的记录由 Paseo MessageReceipts 幂等去重：重启安全放回队首。
                 const q = state.persisted.queue[agentId] ?? (state.persisted.queue[agentId] = []);
                 if (!q.some((existing) => existing.id === cur.id)) {
@@ -4754,6 +4767,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             }
             if (!(await ctx.save())) state.saveRetryPending = true;
             if (ctx.isClosed()) return;
+            for (const text of discardedDirectTexts) {
+              emitSendText(
+                ctx,
+                notifyChat,
+                `重启前的打断/插话消息未发出，请重发：「${text.replace(/\s+/g, " ").slice(0, 120)}」`,
+                [text],
+              );
+            }
             for (const text of possibleSentTexts) {
               emitSendText(
                 ctx,

@@ -28,6 +28,7 @@ const queuedSchema = z.object({
 
 const inFlightSchema = queuedSchema.extend({
   clientMessageId: z.string().optional(),
+  origin: z.enum(["queue", "direct_immediate"]).optional(),
 });
 
 const shellJobSchema = z.object({

@@ -55,8 +55,11 @@ export interface NotifiedMarker {
 /** 去重记录的容量上限；内存与落盘用同一个值，避免只在写文件时裁剪。 */
 export const RECORD_LIMIT = 500;
 
-/** 持久化的在途排队消息：携带稳定 clientMessageId 供 Paseo MessageReceipts 跨重连/重启幂等去重；缺失仅见于旧版升级前状态。 */
-export type PersistedInFlight = QueuedMessage & { clientMessageId?: string };
+/** 持久化的在途发送记录：queue 含出队与空闲直发（重启放回队首幂等重放）；direct_immediate 为 steer/interrupt 直发（重启丢弃并提示重发）。 */
+export type PersistedInFlight = QueuedMessage & {
+  clientMessageId?: string;
+  origin?: "queue" | "direct_immediate";
+};
 
 export type DecidedPermissionState = "allow" | "deny" | "answered" | "resolved_elsewhere" | "unconfirmed";
 
