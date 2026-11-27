@@ -489,4 +489,163 @@ describe("live replies lifecycle through serial executor", () => {
     expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1))).toContain("最终答案");
     await t.session.close();
   });
+
+  it("abandoned turn pendingView is dropped across replacement and new turn", async () => {
+    // Sub-case 1: replacement abandons t1 while initial sendCard is in flight and pendingView queued
+    const idlePage = page("", { agent: { title: "会话", status: "idle", activeTurn: null } as TimelinePage["agent"] });
+    const t = await setupSession({ initialPage: idlePage });
+    await vi.advanceTimersByTimeAsync(20);
+
+    const card1Gate = deferred<string>();
+    t.feishu.sendCard.mockReturnValueOnce(card1Gate.promise);
+    t.read.mockResolvedValue(
+      page("t1进度1", {
+        agent: { title: "会话", status: "running", activeTurn: { turnId: "t1" } } as TimelinePage["agent"],
+        entries: [
+          {
+            provider: "codex",
+            turnId: "t1",
+            timestamp: "now",
+            seqStart: 1,
+            seqEnd: 1,
+            sourceSeqRanges: [],
+            collapsed: [],
+            item: { type: "assistant_message", text: "t1进度1" },
+          },
+        ],
+      }),
+    );
+    t.session.onTurnStarted("a", "会话", "t1");
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
+
+    // Queue a newer pendingView on t1 while card1Gate is still unresolved
+    await vi.advanceTimersByTimeAsync(1_100);
+    t.read.mockResolvedValue(
+      page("t1进度2-应被丢弃", {
+        agent: { title: "会话", status: "running", activeTurn: { turnId: "t1" } } as TimelinePage["agent"],
+        entries: [
+          {
+            provider: "codex",
+            turnId: "t1",
+            timestamp: "now",
+            seqStart: 2,
+            seqEnd: 2,
+            sourceSeqRanges: [],
+            collapsed: [],
+            item: { type: "assistant_message", text: "t1进度2-应被丢弃" },
+          },
+        ],
+      }),
+    );
+    t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "delta" } });
+    await vi.advanceTimersByTimeAsync(20);
+
+    // Emit replacement -> old turn t1 is abandoned before card1Gate resolves
+    t.read.mockResolvedValue(
+      page("", { epoch: "e2", agent: { title: "会话", status: "idle", activeTurn: null } as TimelinePage["agent"] }),
+    );
+    t.event({ type: "replacement", epoch: "e2" });
+    await vi.advanceTimersByTimeAsync(20);
+
+    card1Gate.resolve("card-t1");
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(JSON.stringify(t.feishu.updateCard.mock.calls)).not.toContain("t1进度2-应被丢弃");
+    await t.session.close();
+
+    // Sub-case 2: new turn t2 replaces active t1 while t1 card write is in flight with pendingView
+    const t2 = await setupSession({ initialPage: idlePage });
+    await vi.advanceTimersByTimeAsync(20);
+    const card2Gate = deferred<string>();
+    t2.feishu.sendCard.mockReturnValueOnce(card2Gate.promise);
+    t2.read.mockResolvedValue(
+      page("t1旧进度1", {
+        agent: { title: "会话", status: "running", activeTurn: { turnId: "t1" } } as TimelinePage["agent"],
+        entries: [
+          {
+            provider: "codex",
+            turnId: "t1",
+            timestamp: "now",
+            seqStart: 1,
+            seqEnd: 1,
+            sourceSeqRanges: [],
+            collapsed: [],
+            item: { type: "assistant_message", text: "t1旧进度1" },
+          },
+        ],
+      }),
+    );
+    t2.session.onTurnStarted("a", "会话", "t1");
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(t2.feishu.sendCard).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1_100);
+    t2.read.mockResolvedValue(
+      page("t1旧进度2-切换t2应丢弃", {
+        agent: { title: "会话", status: "running", activeTurn: { turnId: "t1" } } as TimelinePage["agent"],
+        entries: [
+          {
+            provider: "codex",
+            turnId: "t1",
+            timestamp: "now",
+            seqStart: 2,
+            seqEnd: 2,
+            sourceSeqRanges: [],
+            collapsed: [],
+            item: { type: "assistant_message", text: "t1旧进度2-切换t2应丢弃" },
+          },
+        ],
+      }),
+    );
+    t2.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "delta" } });
+    await vi.advanceTimersByTimeAsync(20);
+
+    // Start new turn t2 before card2Gate resolves
+    t2.read.mockResolvedValue(
+      page("", { agent: { title: "会话", status: "running", activeTurn: { turnId: "t2" } } as TimelinePage["agent"] }),
+    );
+    t2.session.onTurnStarted("a", "会话", "t2");
+    await vi.advanceTimersByTimeAsync(20);
+
+    card2Gate.resolve("card-old-t1");
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(JSON.stringify(t2.feishu.updateCard.mock.calls)).not.toContain("t1旧进度2-切换t2应丢弃");
+    await t2.session.close();
+  });
+
+  it("subscription_restored invalidates pre-restore readTimeline snapshots", async () => {
+    const t = await setupSession();
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
+
+    const staleReadGate = deferred<TimelinePage>();
+    const postRestoreGate = deferred<TimelinePage>();
+    t.read.mockImplementationOnce(() => staleReadGate.promise).mockImplementationOnce(() => postRestoreGate.promise);
+
+    t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "trigger-stale-read" } });
+    await vi.advanceTimersByTimeAsync(20);
+
+    // subscription_restored arrives while staleReadGate is in flight
+    t.event({ type: "subscription_restored" });
+
+    // Resolving the pre-restore snapshot as idle must be ignored (must neither seal turn nor mark bound ready)
+    staleReadGate.resolve(
+      page("stale-idle", {
+        agent: { title: "会话", status: "idle", activeTurn: null } as TimelinePage["agent"],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(20);
+    expect(JSON.stringify(t.feishu.updateCard.mock.calls)).not.toContain("已结束（状态待核对）");
+
+    // Because bound.view must still be unknown until post-restore snapshot lands, text queues instead of sending
+    await t.session.handleText({ messageId: "m-before-restore", chatId: "c", text: "hold-until-restored" });
+    expect(t.sends).toHaveLength(0);
+    expect(t.feishu.sendText.mock.calls.at(-1)?.[1]).toContain("已排队");
+
+    // Post-restore read completes with running progress -> paints card & becomes ready
+    postRestoreGate.resolve(page("恢复后进展"));
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(JSON.stringify(t.feishu.updateCard.mock.calls)).toContain("恢复后进展");
+    await t.session.close();
+  });
 });

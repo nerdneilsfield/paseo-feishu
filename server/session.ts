@@ -977,6 +977,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
   }
 
+  function abandonTurn(bound: BoundView): void {
+    if (!bound.turn) return;
+    clearTurnCardDue(bound.agentId, bound.generation, bound.turn.startedSeq);
+    bound.turn.pendingView = null;
+    bound.turn.sealed = true;
+    bound.turn = null;
+  }
+
   function drainTurnCardWrite(
     ctx: StepContext<EffectLabel>,
     agentId: string,
@@ -1029,6 +1037,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       !turn.pendingView ||
       turn.sealed ||
       turn.creationFailed ||
+      state.bound?.turn !== turn ||
       state.bound?.agentId !== agentId ||
       state.bound.generation !== generation
     ) {
@@ -2638,9 +2647,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       bound.turn!.id = turnId;
       return;
     }
-    if (bound.turn) {
-      clearTurnCardDue(bound.agentId, bound.generation, bound.turn.startedSeq);
-    }
+    abandonTurn(bound);
     bound.turn = createTurnCardObj(turnId, agentTitle || bound.title, state.eventSeq);
     bound.sent = null;
     clearFollowUpWait(ops);
@@ -3768,7 +3775,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
         if (bound.epoch !== null && bound.epoch !== page.epoch) {
           bound.history = null;
-          bound.turn = null;
+          abandonTurn(bound);
           bound.epoch = page.epoch;
           bound.view = "unknown";
           bound.dirty = true;
@@ -3860,7 +3867,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         } else if (turnDecision === "backfill_id") {
           bound.turn!.id = activeId;
         } else if (turnDecision === "new_turn") {
-          if (bound.turn) clearTurnCardDue(bound.agentId, bound.generation, bound.turn.startedSeq);
+          abandonTurn(bound);
           bound.turn = createTurnCardObj(activeId, page.agent?.title ?? bound.title, state.eventSeq);
           bound.sent = null;
           if (ops.followUpWait && label.startedSeq > ops.followUpWait.armedAtSeq) {
@@ -4686,7 +4693,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           if (e.type === "replacement") {
             bound.history = null;
             bound.epoch = null;
-            bound.turn = null;
+            abandonTurn(bound);
             bound.minValidReadSeq = state.eventSeq;
             bound.lastReadAt = -Infinity;
             bound.view = "unknown";
@@ -4695,6 +4702,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             return;
           }
           if (e.type === "subscription_restored") {
+            bound.minValidReadSeq = state.eventSeq;
             bound.view = "unknown";
             bound.dirty = true;
             scheduleRead(ctx, bound);
