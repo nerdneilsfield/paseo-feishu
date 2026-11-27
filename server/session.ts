@@ -359,6 +359,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   const opRecords = new Map<OpId, OpRecord>();
   const pendingCardResponds = new Set<(r: CardResponse) => void>();
   const pendingTextDones = new Set<() => void>();
+  const notifyingShellJobs = new Set<string>();
   const timeoutTimers = new Set<ReturnType<typeof setTimeout>>();
 
   let activeSubscription: {
@@ -1621,16 +1622,19 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         const output = await deps.shell.readTail(job, SHELL_LOG_TAIL).catch(() => "");
         try {
           await feishu.sendCard(job.chatId, cards.shellResult({ job, output }));
-          return { cardOk: true };
+          return { cardOk: true, delivered: true };
         } catch (err) {
           logErr("shell result card", err);
-          await feishu
+          const textOk = await feishu
             .sendText(
               job.chatId,
               `#${job.id} 结果卡片发送失败；退出码 ${job.exitCode ?? "未知"}，日志：${job.logPath}`,
             )
-            .catch(() => undefined);
-          return { cardOk: false };
+            .then(
+              () => true,
+              () => false,
+            );
+          return { cardOk: false, delivered: textOk };
         }
       },
     });
@@ -4565,7 +4569,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             const prev = state.persisted.shellJobs[idx]!;
             let merged = mergeShellJob(prev, probe.job);
             if (probe.kind === "recovered" && merged.endedAt !== null && !prev.notified && !state.closed) {
-              merged = { ...merged, notified: true };
+              // 恢复到的已结束任务不在发卡前写 notified=true，待结果送达后再持久化（宁可在崩溃窗口重发一次，绝不漏发）。
               pendingCards.push(merged);
             } else if (probe.kind === "log_only") {
               pendingNotices.push({
@@ -4592,7 +4596,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             if (ctx.isClosed()) return;
           }
           for (const cardJob of pendingCards) {
-            sendShellResultEffect(ctx, cardJob, true);
+            if (!notifyingShellJobs.has(cardJob.id)) {
+              notifyingShellJobs.add(cardJob.id);
+              sendShellResultEffect(ctx, cardJob, true);
+            }
           }
           for (const notice of pendingNotices) {
             emitSendText(ctx, notice.chatId, notice.text, notice.sensitive ?? []);
@@ -4619,8 +4626,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         if (idx >= 0) {
           const prev = state.persisted.shellJobs[idx]!;
           const merged = mergeShellJob(prev, settled);
-          if (merged.endedAt !== null && !merged.notified && !state.closed) {
+          if (merged.endedAt !== null && !merged.notified && !notifyingShellJobs.has(merged.id) && !state.closed) {
             merged.notified = true;
+            notifyingShellJobs.add(merged.id);
             sendShellResultEffect(ctx, merged, true);
           }
           changed =
@@ -4676,9 +4684,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             if (idx < 0) continue;
             const prev = state.persisted.shellJobs[idx]!;
             const merged = mergeShellJob(prev, next);
-            if (merged.endedAt !== null && !merged.notified && !state.closed) {
+            if (merged.endedAt !== null && !merged.notified && !notifyingShellJobs.has(merged.id) && !state.closed) {
               // T21: 派发通知前先在步骤内占位 notified=true 并持久化（或由同一对象防重），防并发 poll 重复发送！
               merged.notified = true;
+              notifyingShellJobs.add(merged.id);
               sendShellResultEffect(ctx, merged, true);
             }
             if (
@@ -4705,6 +4714,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       }
 
       case "shellTail": {
+        notifyingShellJobs.delete(label.job.id);
+        const delivered =
+          outcome.ok && Boolean((outcome.value as { delivered?: boolean } | undefined)?.delivered);
+        if (label.logNotified && delivered && !state.closed && !ctx.isClosed()) {
+          const idx = state.persisted.shellJobs.findIndex((j) => j.id === label.job.id);
+          if (idx >= 0 && !state.persisted.shellJobs[idx]!.notified) {
+            state.persisted.shellJobs[idx] = { ...state.persisted.shellJobs[idx]!, notified: true };
+            if (!(await ctx.save())) state.saveRetryPending = true;
+          }
+        }
         opRec?.done?.();
         return;
       }
@@ -4805,6 +4824,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             });
           }
           ensureShellPoller();
+          for (const job of state.persisted.shellJobs) {
+            if (job.endedAt !== null && !job.notified && !notifyingShellJobs.has(job.id) && !ctx.isClosed()) {
+              notifyingShellJobs.add(job.id);
+              sendShellResultEffect(ctx, job, true);
+            }
+          }
           state.startupDone = true;
           if (
             state.connected &&
@@ -5071,6 +5096,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           state.activeTokens.clear();
           state.retiredTokens.clear();
           state.navigationCards.clear();
+          notifyingShellJobs.clear();
           pendingHistory.length = 0;
 
           // 消费全部未调用的卡片回调与文字完成器（T22）；close 绝不等待外部 I/O（如 shell.start）

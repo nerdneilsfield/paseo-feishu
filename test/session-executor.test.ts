@@ -460,6 +460,8 @@ async function createBoundStack(opts: {
   initialReady?: boolean;
   shell?: FakeShell;
   setupPaseo?: (paseo: ControlledPaseo) => void;
+  setupStore?: (store: MemStore) => void;
+  setupFeishu?: (feishu: ControlledFeishu) => void;
 } = {}) {
   const persisted = opts.persisted ?? emptyState();
   if (opts.agentId !== null) {
@@ -475,12 +477,14 @@ async function createBoundStack(opts: {
     };
   }
   const store = new MemStore(persisted);
+  opts.setupStore?.(store);
   const paseo = new ControlledPaseo(opts.initialReady ?? true);
   for (const a of opts.agents ?? [agentSummary({ id: "a1" }), agentSummary({ id: "a2" })]) {
     paseo.agents.set(a.id, a);
   }
   opts.setupPaseo?.(paseo);
   const feishu = new ControlledFeishu();
+  opts.setupFeishu?.(feishu);
   const shell = opts.shell ?? fakeShell();
   const session = await createSession({
     ownerOpenId: OWNER,
@@ -3254,6 +3258,152 @@ describe("session executor acceptance T01-T30 & V4", () => {
       await sRestart.session.idle();
       expect(sRestart.sends).toHaveLength(0);
       await sRestart.session.close();
+    }
+  });
+
+  it("R7-3: recovered finished shell jobs persist notified only after result delivery succeeds", async () => {
+    // Sub-case A: close() interrupts shellRecoverStarting before card dispatch -> notified stays false on disk -> restart delivers card once
+    {
+      const init = emptyState();
+      init.binding = {
+        chatId: CHAT,
+        openId: OWNER,
+        agentId: "a1",
+        bindingRevision: 1,
+        pickerMessageId: null,
+        pickerRevision: 0,
+        pickerWorkspaceId: null,
+      };
+      init.shellJobs = [
+        {
+          id: "job-r7-3-close",
+          command: "echo done",
+          cwd: "/tmp/ws-a1",
+          chatId: CHAT,
+          startedAt: 100,
+          endedAt: null,
+          exitCode: null,
+          pid: null,
+          logPath: "/tmp/job-r7-3-close.log",
+          notified: false,
+          status: "starting",
+        },
+      ];
+      const probeEntered = deferred<void>();
+      const probeGate = deferred<Awaited<ReturnType<FakeShell["probeStarting"]>>>();
+      const saveEntered = deferred<void>();
+      const saveGate = deferred<boolean>();
+      const sh = fakeShell();
+      sh.probeBehavior = async () => {
+        probeEntered.resolve();
+        return probeGate.promise;
+      };
+      const s = await createBoundStack({
+        persisted: init,
+        shell: sh,
+        setupStore: (store) => {
+          store.saveBehavior = (next) => {
+            if (next.shellJobs[0]?.endedAt === 500) {
+              saveEntered.resolve();
+              return saveGate.promise;
+            }
+            return true;
+          };
+        },
+      });
+      await probeEntered.promise;
+      probeGate.resolve({
+        kind: "recovered",
+        job: {
+          ...init.shellJobs[0]!,
+          status: "running",
+          pid: 7777,
+          endedAt: 500,
+          exitCode: 0,
+          notified: false,
+        },
+      });
+      await saveEntered.promise;
+      const closing = s.session.close();
+      saveGate.resolve(true);
+      await closing;
+
+      expect(s.feishu.cards.filter((c) => JSON.stringify(c.card).includes("job-r7-3-close"))).toHaveLength(0);
+      expect(s.store.state.shellJobs[0]?.endedAt).toBe(500);
+      expect(s.store.state.shellJobs[0]?.notified).toBe(false);
+
+      const sRestart = await createBoundStack({ persisted: s.store.state, shell: fakeShell() });
+      await vi.waitFor(() =>
+        expect(sRestart.feishu.cards.some((c) => JSON.stringify(c.card).includes("job-r7-3-close"))).toBe(true),
+      );
+      await sRestart.session.idle();
+      expect(sRestart.store.state.shellJobs[0]?.notified).toBe(true);
+      await sRestart.session.close();
+
+      const sRestart2 = await createBoundStack({ persisted: sRestart.store.state, shell: fakeShell() });
+      await sRestart2.session.idle();
+      expect(
+        sRestart2.feishu.cards.filter((c) => JSON.stringify(c.card).includes("job-r7-3-close")),
+      ).toHaveLength(0);
+      await sRestart2.session.close();
+    }
+
+    // Sub-case B: result delivery (both card and fallback text) fails -> notified remains false -> subsequent restart retries
+    {
+      const init = emptyState();
+      init.binding = {
+        chatId: CHAT,
+        openId: OWNER,
+        agentId: "a1",
+        bindingRevision: 1,
+        pickerMessageId: null,
+        pickerRevision: 0,
+        pickerWorkspaceId: null,
+      };
+      init.shellJobs = [
+        {
+          id: "job-r7-3-fail",
+          command: "echo fail",
+          cwd: "/tmp/ws-a1",
+          chatId: CHAT,
+          startedAt: 100,
+          endedAt: null,
+          exitCode: null,
+          pid: null,
+          logPath: "/tmp/job-r7-3-fail.log",
+          notified: false,
+          status: "starting",
+        },
+      ];
+      const sh = fakeShell();
+      sh.probeBehavior = async (job) => ({
+        kind: "recovered",
+        job: { ...job, status: "running", pid: 8888, endedAt: 600, exitCode: 1, notified: false },
+      });
+      const sFail = await createBoundStack({
+        persisted: init,
+        shell: sh,
+        setupFeishu: (feishu) => {
+          feishu.sendCardBehavior = async () => {
+            throw new Error("card API down");
+          };
+          feishu.sendText = async () => {
+            throw new Error("text API down");
+          };
+        },
+      });
+      await sFail.session.idle();
+      expect(sFail.store.state.shellJobs[0]?.endedAt).toBe(600);
+      expect(sFail.store.state.shellJobs[0]?.notified).toBe(false);
+      await sFail.session.close();
+
+      const sRetry = await createBoundStack({ persisted: sFail.store.state, shell: fakeShell() });
+      await vi.waitFor(() =>
+        expect(sRetry.feishu.cards.some((c) => JSON.stringify(c.card).includes("job-r7-3-fail"))).toBe(true),
+      );
+      await sRetry.session.idle();
+      expect(sRetry.store.state.shellJobs[0]?.notified).toBe(true);
+      await sRetry.session.close();
     }
   });
 });
