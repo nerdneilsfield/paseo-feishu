@@ -135,6 +135,18 @@ function toast(type: ToastType, content: string): CardResponse {
   return { toast: { type, content } };
 }
 
+function mergeShellJob(prev: ShellJob, incoming: ShellJob): ShellJob {
+  const endedAt = prev.endedAt ?? incoming.endedAt;
+  const exitCode = prev.endedAt !== null ? (prev.exitCode ?? incoming.exitCode) : incoming.exitCode;
+  return {
+    ...prev,
+    ...incoming,
+    endedAt,
+    exitCode,
+    notified: prev.notified || incoming.notified,
+  };
+}
+
 function withTimeout<T>(
   promise: Promise<T>,
   ms: number,
@@ -4356,11 +4368,37 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           settled: ShellJob;
         };
         const idx = state.persisted.shellJobs.findIndex((j) => j.id === label.job.id);
-        if (idx >= 0) state.persisted.shellJobs[idx] = settled;
-        if (alreadyEnded) {
-          if (!(await ctx.save())) state.saveRetryPending = true;
-          if (ctx.isClosed()) return;
-          emitSendText(ctx, label.chatId, `#${label.job.id} 已经结束了。`, [], opRec?.done);
+        let mergedEnded = alreadyEnded;
+        let changed = false;
+        if (idx >= 0) {
+          const prev = state.persisted.shellJobs[idx]!;
+          const merged = mergeShellJob(prev, settled);
+          if (merged.endedAt !== null && !merged.notified && !state.closed) {
+            merged.notified = true;
+            sendShellResultEffect(ctx, merged, true);
+          }
+          changed =
+            merged.endedAt !== prev.endedAt ||
+            merged.exitCode !== prev.exitCode ||
+            merged.notified !== prev.notified;
+          if (changed) state.persisted.shellJobs[idx] = merged;
+          mergedEnded = merged.endedAt !== null;
+        }
+        if (mergedEnded) {
+          if (changed) {
+            if (!(await ctx.save())) state.saveRetryPending = true;
+            if (ctx.isClosed()) return;
+          }
+          if (!state.persisted.shellJobs.some((j) => j.endedAt === null)) {
+            stopShellPoller();
+          }
+          emitSendText(
+            ctx,
+            label.chatId,
+            alreadyEnded ? `#${label.job.id} 已经结束了。` : `已向 #${label.job.id} 发送终止信号。`,
+            [],
+            opRec?.done,
+          );
           return;
         }
         emitSendText(ctx, label.chatId, `已向 #${label.job.id} 发送终止信号。`, [], opRec?.done);
@@ -4377,14 +4415,21 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             const idx = state.persisted.shellJobs.findIndex((j) => j.id === next.id);
             if (idx < 0) continue;
             const prev = state.persisted.shellJobs[idx]!;
-            if (next.endedAt === prev.endedAt && next.exitCode === prev.exitCode) continue;
-            state.persisted.shellJobs[idx] = next;
-            changed = true;
-            if (next.endedAt !== null && !next.notified && !state.closed) {
+            const merged = mergeShellJob(prev, next);
+            if (merged.endedAt !== null && !merged.notified && !state.closed) {
               // T21: 派发通知前先在步骤内占位 notified=true 并持久化（或由同一对象防重），防并发 poll 重复发送！
-              next.notified = true;
-              sendShellResultEffect(ctx, next, true);
+              merged.notified = true;
+              sendShellResultEffect(ctx, merged, true);
             }
+            if (
+              merged.endedAt === prev.endedAt &&
+              merged.exitCode === prev.exitCode &&
+              merged.notified === prev.notified
+            ) {
+              continue;
+            }
+            state.persisted.shellJobs[idx] = merged;
+            changed = true;
           }
           if (changed) {
             if (!(await ctx.save())) state.saveRetryPending = true;

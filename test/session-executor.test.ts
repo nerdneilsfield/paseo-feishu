@@ -2158,4 +2158,68 @@ describe("session executor acceptance T01-T30 & V4", () => {
     expect(s2.store.state.notified.some((n) => n.key === "a1:t2")).toBe(true);
     await s2.session.close();
   });
+
+  it("R4-7: concurrent shellKill and shellPoll preserve monotonic endedAt and notified without duplicate or lost shellResult cards", async () => {
+    // Sub-case 1: shellKill blocks inside kill() while shellPoll observes exit and sends Result Card #1;
+    // resolving kill() afterwards must NOT overwrite endedAt/notified back to null/false or trigger Result Card #2.
+    const s1 = await createBoundStack({ deps: { shellPollMs: 5 } });
+    await s1.session.handleText(incoming("/shell ls", "sh-r4-7-1"));
+    await vi.waitFor(() => expect(s1.shell.started).toHaveLength(1));
+    const job1Id = s1.shell.started[0]!.id;
+
+    const killEntered = deferred<void>();
+    const killGate = deferred<void>();
+    const origKill = s1.shell.kill.bind(s1.shell);
+    s1.shell.kill = async (job) => {
+      killEntered.resolve();
+      await killGate.promise;
+      await origKill(job);
+    };
+
+    const pKill = s1.session.handleText(incoming(`/shell kill ${job1Id}`, "sh-r4-7-kill1"));
+    await killEntered.promise;
+
+    // While shellKill is blocked in kill(), let shellPoll observe job exit and send the single result card
+    s1.shell.exit = { code: 0, output: "finished-during-kill" };
+    await vi.waitFor(() =>
+      expect(
+        s1.feishu.cards.filter((c) => JSON.stringify(c.card).includes("finished-during-kill")),
+      ).toHaveLength(1),
+    );
+    expect(s1.store.state.shellJobs[0]?.endedAt).not.toBeNull();
+    expect(s1.store.state.shellJobs[0]?.notified).toBe(true);
+
+    // Unblock kill() -> stale { alreadyEnded: false, settled: { endedAt: null, notified: false } } arrives
+    killGate.resolve();
+    await pKill;
+    await vi.waitFor(() =>
+      expect(s1.feishu.texts.some((t) => t.text.includes(`已向 #${job1Id} 发送终止信号`))).toBe(true),
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    await s1.session.idle();
+
+    expect(s1.store.state.shellJobs[0]?.endedAt).not.toBeNull();
+    expect(s1.store.state.shellJobs[0]?.notified).toBe(true);
+    expect(
+      s1.feishu.cards.filter((c) => JSON.stringify(c.card).includes("finished-during-kill")),
+    ).toHaveLength(1);
+    await s1.session.close();
+
+    // Sub-case 2: shellKill discovers alreadyEnded BEFORE shellPoll runs -> delivers shellResult once and sets notified=true
+    const s2 = await createBoundStack({ deps: { shellPollMs: 5000 } });
+    await s2.session.handleText(incoming("/shell echo hi", "sh-r4-7-2"));
+    await vi.waitFor(() => expect(s2.shell.started).toHaveLength(1));
+    const job2Id = s2.shell.started[0]!.id;
+
+    s2.shell.exit = { code: 0, output: "ended-before-poll" };
+    await s2.session.handleText(incoming(`/shell kill ${job2Id}`, "sh-r4-7-kill2"));
+    await s2.session.idle();
+
+    expect(s2.feishu.texts.some((t) => t.text.includes(`#${job2Id} 已经结束了`))).toBe(true);
+    expect(
+      s2.feishu.cards.filter((c) => JSON.stringify(c.card).includes("ended-before-poll")),
+    ).toHaveLength(1);
+    expect(s2.store.state.shellJobs[0]?.notified).toBe(true);
+    await s2.session.close();
+  });
 });
