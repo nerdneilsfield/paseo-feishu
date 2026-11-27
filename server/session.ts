@@ -2050,9 +2050,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const busyNow = isBusy(state, bound);
     const agentQueue = state.persisted.queue[bound.agentId] ?? [];
 
-    // 5–7. steer / interrupt 非 ready 或 writeSlot 占用
+    // 5–7. steer / interrupt 非 ready 或 writeSlot/inFlight 占用
     if (sendBehavior !== "queue") {
-      if (ops.writeSlot !== null) {
+      if (ops.writeSlot !== null || state.persisted.inFlight[bound.agentId] !== undefined) {
         state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
         trimPersistedInMemory(state.persisted);
         if (!(await ctx.save())) state.saveRetryPending = true;
@@ -2092,12 +2092,20 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         done();
         return;
       }
+      const ts = now();
       // 仅当不是向已存在未封口活跃回合注入 steer 时，才设 bound.sent（R3 #1 修复 3 秒永久死锁）。
       const activeUnsealedTurn = bound.turn !== null && !bound.turn.sealed;
       if (!(sendBehavior === "steer" && activeUnsealedTurn)) {
         bound.sent = { opId, armedAtSeq: state.eventSeq, sendSettledSeq: null };
       }
       const explicitBehavior = busyNow ? sendBehavior : undefined;
+      const inFlightItem: PersistedInFlight = {
+        id: msg.messageId,
+        text: msg.text,
+        behavior: explicitBehavior ?? "interrupt",
+        at: ts,
+        clientMessageId: msg.messageId,
+      };
       ops.inFlightSend = {
         opId,
         source: "direct",
@@ -2106,9 +2114,23 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         messageId: msg.messageId,
         fromQueueModeDirect: false,
       };
-      state.persisted.deliveries[msg.messageId] = { state: "claimed", at: now() };
+      state.persisted.deliveries[msg.messageId] = { state: "claimed", at: ts };
+      state.persisted.inFlight[bound.agentId] = inFlightItem;
       trimPersistedInMemory(state.persisted);
-      if (!(await ctx.save())) state.saveRetryPending = true;
+      const saved = await ctx.save();
+      if (!saved) {
+        if (state.persisted.inFlight[bound.agentId]?.id === msg.messageId) {
+          delete state.persisted.inFlight[bound.agentId];
+        }
+        delete state.persisted.deliveries[msg.messageId];
+        if (ops.inFlightSend?.opId === opId) ops.inFlightSend = null;
+        if (bound.sent?.opId === opId) bound.sent = null;
+        releaseSlot(state, bound.agentId, "writeSlot", opId);
+        state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
+        emitSendText(ctx, msg.chatId, "状态写盘失败，消息未发送，请稍后重试。", [msg.text], done);
+        return;
+      }
       if (ctx.isClosed()) {
         if (ops.inFlightSend?.opId === opId) ops.inFlightSend = null;
         if (bound.sent?.opId === opId) bound.sent = null;
@@ -2202,12 +2224,20 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
 
-    // 9. queue 模式且完全空闲就绪 -> 直发并带 requireIdle + abortIfPendingPermissions 保护
+    // 9. queue 模式且完全空闲就绪 -> 写 inFlight + stable clientMessageId 后直发（与出队同轨，关闭/崩溃不静默丢失）
     const opId = ctx.nextOpId();
     if (!claimSlot(state, bound.agentId, "writeSlot", opId)) {
       done();
       return;
     }
+    const ts = now();
+    const inFlightItem: PersistedInFlight = {
+      id: msg.messageId,
+      text: msg.text,
+      behavior: "steer",
+      at: ts,
+      clientMessageId: msg.messageId,
+    };
     bound.sent = { opId, armedAtSeq: state.eventSeq, sendSettledSeq: null };
     ops.inFlightSend = {
       opId,
@@ -2217,9 +2247,23 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       messageId: msg.messageId,
       fromQueueModeDirect: true,
     };
-    state.persisted.deliveries[msg.messageId] = { state: "claimed", at: now() };
+    state.persisted.deliveries[msg.messageId] = { state: "claimed", at: ts };
+    state.persisted.inFlight[bound.agentId] = inFlightItem;
     trimPersistedInMemory(state.persisted);
-    if (!(await ctx.save())) state.saveRetryPending = true;
+    const saved = await ctx.save();
+    if (!saved) {
+      if (state.persisted.inFlight[bound.agentId]?.id === msg.messageId) {
+        delete state.persisted.inFlight[bound.agentId];
+      }
+      delete state.persisted.deliveries[msg.messageId];
+      if (ops.inFlightSend?.opId === opId) ops.inFlightSend = null;
+      if (bound.sent?.opId === opId) bound.sent = null;
+      releaseSlot(state, bound.agentId, "writeSlot", opId);
+      state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
+      emitSendText(ctx, msg.chatId, "状态写盘失败，消息未发送，请稍后重试。", [msg.text], done);
+      return;
+    }
     if (ctx.isClosed()) {
       if (ops.inFlightSend?.opId === opId) ops.inFlightSend = null;
       if (bound.sent?.opId === opId) bound.sent = null;
@@ -2237,10 +2281,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         chatId: msg.chatId,
         messageId: msg.messageId,
         text: msg.text,
+        behavior: "steer",
         fromQueueModeDirect: true,
       },
       run: () =>
-        paseo.send(bound.agentId, msg.text, undefined, {
+        paseo.send(bound.agentId, msg.text, "steer", {
           abortIfPendingPermissions: true,
           requireIdle: true,
           messageId: msg.messageId,
@@ -3678,7 +3723,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             ? label.chatId
             : (state.persisted.binding?.chatId ?? label.chatId);
 
-        // Stage 1: deliveries 结清与退回队首（覆盖 queue 直发与 steer/interrupt 的全部结果，A6）
+        // Stage 1: inFlight 与 deliveries 结清与退回队首（覆盖 queue 直发与 steer/interrupt 的全部结果，A6）
+        if (state.persisted.inFlight[label.agentId]?.id === label.messageId) {
+          delete state.persisted.inFlight[label.agentId];
+        }
         if (!sendResult.ok && label.fromQueueModeDirect && !ops.archived && (sendResult.reason === "busy" || sendResult.reason === "pending_permission")) {
           const ts = now();
           const item: QueuedMessage = {
@@ -3730,7 +3778,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
           const sameView =
             state.bound?.agentId === label.agentId && state.bound.generation === label.generation;
-          if (sameView || !sendResult.ok) {
+          if (sendResult.ok && ops.archived && currentNotifyChat) {
+            const excerptText = label.text.replace(/\s+/g, " ").slice(0, 120);
+            emitSendText(
+              ctx,
+              currentNotifyChat,
+              `归档前已在途的消息「${excerptText}」已被 Paseo 受理（该会话可能已自动取消归档），请到 Paseo 核对。`,
+              [label.text],
+              opRec?.done,
+            );
+          } else if (sameView || !sendResult.ok) {
             if (sendResult.ok) {
               emitSendText(ctx, label.chatId, "Paseo 已受理（非任务完成），进展将在回复卡显示。", [], opRec?.done);
             } else if (sendResult.reason === "unknown") {
@@ -4683,6 +4740,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
                 const q = state.persisted.queue[agentId] ?? (state.persisted.queue[agentId] = []);
                 if (!q.some((existing) => existing.id === cur.id)) {
                   q.unshift(toQueuedMessage(cur));
+                }
+                if (state.persisted.deliveries[cur.id]?.state === "claimed") {
+                  state.persisted.deliveries[cur.id] = { state: "accepted", at: now() };
                 }
                 delete state.persisted.inFlight[agentId];
               } else {

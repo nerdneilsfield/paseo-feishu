@@ -155,6 +155,7 @@ class MemStore implements Store {
   }
 }
 
+type ReceiptEntry = { state: "pending" | "completed"; activeTurnBehavior: ActiveTurnBehavior };
 class ControlledPaseo implements PaseoPort {
   private _ready = true;
   private connListeners = new Set<(connected: boolean) => void>();
@@ -176,7 +177,7 @@ class ControlledPaseo implements PaseoPort {
     options?: SendOptions;
   }> = [];
   providerExecutions: Array<{ agentId: string; text: string; messageId?: string }> = [];
-  receipts: Map<string, "pending" | "completed"> | null = null;
+  receipts: Map<string, ReceiptEntry> | null = null;
   sendBehavior:
     | ((
         kind: "dispatch" | "direct",
@@ -296,14 +297,24 @@ class ControlledPaseo implements PaseoPort {
     }
     if (!this._ready) return { ok: false, reason: "not_connected" };
     if (this.receipts && messageId) {
+      const normalizedBehavior: ActiveTurnBehavior = behavior ?? "interrupt";
       const key = `${agentId}:${messageId}`;
       const existing = this.receipts.get(key);
-      if (existing === "completed") return { ok: true };
-      if (existing === "pending") return { ok: false, reason: "unknown" };
+      if (existing) {
+        if (existing.state === "completed") {
+          return existing.activeTurnBehavior === normalizedBehavior ? { ok: true } : { ok: false, reason: "unknown" };
+        }
+        return { ok: false, reason: "unknown" };
+      }
       const res = this.sendBehavior
         ? await this.sendBehavior("dispatch", agentId, text, behavior)
         : (this.sendQueue.shift() ?? { ok: true as const });
-      if (!this.receipts.has(key)) this.receipts.set(key, res.ok ? "completed" : "pending");
+      if (!this.receipts.has(key)) {
+        this.receipts.set(key, {
+          state: res.ok ? "completed" : "pending",
+          activeTurnBehavior: normalizedBehavior,
+        });
+      }
       this.providerExecutions.push({ agentId, text, messageId });
       return res;
     }
@@ -331,9 +342,37 @@ class ControlledPaseo implements PaseoPort {
       ...(messageId ? { messageId } : {}),
       ...(options ? { options } : {}),
     });
-    if (this.sendBehavior) return this.sendBehavior("direct", agentId, text, behavior, options);
     if (!this._ready) return { ok: false, reason: "not_connected" };
-    return this.sendQueue.shift() ?? { ok: true };
+    if (this.receipts && messageId) {
+      const normalizedBehavior: ActiveTurnBehavior = behavior ?? "interrupt";
+      const key = `${agentId}:${messageId}`;
+      const existing = this.receipts.get(key);
+      if (existing) {
+        if (existing.state === "completed") {
+          return existing.activeTurnBehavior === normalizedBehavior ? { ok: true } : { ok: false, reason: "unknown" };
+        }
+        return { ok: false, reason: "unknown" };
+      }
+      const res = this.sendBehavior
+        ? await this.sendBehavior("direct", agentId, text, behavior, options)
+        : (this.sendQueue.shift() ?? { ok: true as const });
+      if (!this.receipts.has(key)) {
+        this.receipts.set(key, {
+          state: res.ok ? "completed" : "pending",
+          activeTurnBehavior: normalizedBehavior,
+        });
+      }
+      this.providerExecutions.push({ agentId, text, messageId });
+      return res;
+    }
+    if (this.sendBehavior) {
+      const res = await this.sendBehavior("direct", agentId, text, behavior, options);
+      this.providerExecutions.push({ agentId, text, ...(messageId ? { messageId } : {}) });
+      return res;
+    }
+    const res = this.sendQueue.shift() ?? { ok: true };
+    this.providerExecutions.push({ agentId, text, ...(messageId ? { messageId } : {}) });
+    return res;
   }
   async respondToPermission(
     agentId: string,
@@ -2507,7 +2546,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
     // Part A (exact GPT #1 & Gemini #1 race): m1 & m2 queued -> m1 enters handle.send (completed receipt on Paseo),
     // another step holds ctx.save() -> close() drops pending sendDispatched / doneSend before inFlight clears ->
     // restart replays m1 with identical messageId -> Paseo MessageReceipts returns ok without re-executing provider!
-    const sharedReceipts = new Map<string, "pending" | "completed">();
+    const sharedReceipts = new Map<string, ReceiptEntry>();
     const s = await createBoundStack();
     s.paseo.receipts = sharedReceipts;
     s.paseo.readBehavior = async () => page({}, "busy", "t1", true);
@@ -2516,10 +2555,10 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await s.session.handleText(incoming("m2-r5-1", "id-r5-1b"));
 
     const m1Gate = deferred<SendResult>();
-    s.paseo.sendBehavior = async (_k, _a, text) => {
+    s.paseo.sendBehavior = async (_k, _a, text, behavior) => {
       if (text === "m1-r5-1") {
         // Simulates handle.send() reaching Paseo server, executing provider once, and writing completed receipt
-        sharedReceipts.set("a1:id-r5-1a", "completed");
+        sharedReceipts.set("a1:id-r5-1a", { state: "completed", activeTurnBehavior: behavior ?? "interrupt" });
         return m1Gate.promise;
       }
       return { ok: true };
@@ -2562,7 +2601,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await sRestart.session.close();
 
     // Part B: pending receipt on Paseo (crashed/closed before completed receipt) -> replay hits agent_request_outcome_unknown -> clears inFlight & warns once
-    const pendingReceipts = new Map<string, "pending" | "completed">();
+    const pendingReceipts = new Map<string, ReceiptEntry>();
     const s2 = await createBoundStack();
     s2.paseo.receipts = pendingReceipts;
     s2.paseo.readBehavior = async () => page({}, "busy", "t1", true);
@@ -2571,9 +2610,9 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await s2.session.handleText(incoming("m2-after-pend", "id-r5-1-next"));
 
     const pendGate = deferred<SendResult>();
-    s2.paseo.sendBehavior = async (_k, _a, text) => {
+    s2.paseo.sendBehavior = async (_k, _a, text, behavior) => {
       if (text === "m1-pending") {
-        pendingReceipts.set("a1:id-r5-1-pend", "pending");
+        pendingReceipts.set("a1:id-r5-1-pend", { state: "pending", activeTurnBehavior: behavior ?? "interrupt" });
         return pendGate.promise;
       }
       return { ok: true };
@@ -3020,5 +3059,132 @@ describe("session executor acceptance T01-T30 & V4", () => {
     ).toBe(true);
     expect(s3.feishu.texts.map((t) => t.text)).toEqual(["A1 · 失败：anon-fail"]);
     await s3.session.close();
+  });
+
+  it("R6-2: idle/direct sends persist inFlight with stable clientMessageId so close during claimed save recovers without silent loss or replay conflict", async () => {
+    // Sub-case A (exact GPT #2): idle queue direct send closed during claimed save -> never calls send before close -> restart recovers & delivers once, redelivery still deduped
+    const s1 = await createBoundStack();
+    await s1.session.idle();
+
+    const saveEntered1 = deferred<void>();
+    const saveGate1 = deferred<boolean>();
+    s1.store.saveBehavior = (next) => {
+      if (next.deliveries["m-r6-2a"]?.state === "claimed") {
+        saveEntered1.resolve();
+        return saveGate1.promise;
+      }
+      return true;
+    };
+    const pMsg1 = s1.session.handleText(incoming("idle-during-close", "m-r6-2a"));
+    await saveEntered1.promise;
+
+    const closing1 = s1.session.close();
+    saveGate1.resolve(true);
+    await closing1;
+    await pMsg1;
+
+    expect(s1.sends).toHaveLength(0);
+    expect(s1.store.state.inFlight["a1"]?.clientMessageId).toBe("m-r6-2a");
+
+    const s1Restart = await createBoundStack({ persisted: s1.store.state });
+    await vi.waitFor(() => expect(s1Restart.sends.some((x) => x.text === "idle-during-close")).toBe(true));
+    await s1Restart.session.idle();
+    expect(s1Restart.sends).toHaveLength(1);
+    expect(s1Restart.sends[0]!.messageId).toBe("m-r6-2a");
+    expect(s1Restart.store.state.inFlight["a1"]).toBeUndefined();
+    expect(s1Restart.store.state.deliveries["m-r6-2a"]?.state).toBe("accepted");
+
+    // Feishu redelivery of same messageId remains deduplicated
+    await s1Restart.session.handleText(incoming("idle-during-close", "m-r6-2a"));
+    await s1Restart.session.idle();
+    expect(s1Restart.sends).toHaveLength(1);
+    await s1Restart.session.close();
+
+    // Sub-case B: idle direct send accepted by Paseo before close -> restart replays with identical messageId & activeTurnBehavior -> idempotent ok without conflict
+    const sharedReceipts = new Map<string, ReceiptEntry>();
+    const s2 = await createBoundStack();
+    s2.paseo.receipts = sharedReceipts;
+    await s2.session.idle();
+
+    const gate2 = deferred<SendResult>();
+    s2.paseo.sendBehavior = async (_k, aid, text, behavior) => {
+      if (text === "idle-accepted-crash") {
+        sharedReceipts.set(`${aid}:m-r6-2b`, {
+          state: "completed",
+          activeTurnBehavior: behavior ?? "interrupt",
+        });
+        return gate2.promise;
+      }
+      return { ok: true };
+    };
+    const pMsg2 = s2.session.handleText(incoming("idle-accepted-crash", "m-r6-2b"));
+    await vi.waitFor(() => expect(s2.sends.some((x) => x.text === "idle-accepted-crash")).toBe(true));
+
+    await s2.session.close();
+    gate2.resolve({ ok: true });
+    await pMsg2;
+
+    const s2Restart = await createBoundStack({ persisted: s2.store.state });
+    s2Restart.paseo.receipts = sharedReceipts;
+    await vi.waitFor(() => expect(s2Restart.sends.some((x) => x.text === "idle-accepted-crash")).toBe(true));
+    await s2Restart.session.idle();
+    const totalExecs2 =
+      s2.paseo.providerExecutions.filter((x) => x.text === "idle-accepted-crash").length +
+      s2Restart.paseo.providerExecutions.filter((x) => x.text === "idle-accepted-crash").length;
+    expect(totalExecs2).toBe(1);
+    expect(s2Restart.feishu.texts.some((t) => t.text.includes("不确定"))).toBe(false);
+    expect(s2Restart.store.state.inFlight["a1"]).toBeUndefined();
+    await s2Restart.session.close();
+
+    // Sub-case C: steer mode direct send during busy turn closed during claimed save -> restart recovers & sends once with steer behavior
+    const s3 = await createBoundStack();
+    s3.paseo.readBehavior = async () => page({}, "r", "t1", true);
+    await s3.session.idle();
+    await s3.session.handleText(incoming("/behavior steer", "b-r6-2c"));
+
+    const saveEntered3 = deferred<void>();
+    const saveGate3 = deferred<boolean>();
+    s3.store.saveBehavior = (next) => {
+      if (next.deliveries["m-r6-2c"]?.state === "claimed") {
+        saveEntered3.resolve();
+        return saveGate3.promise;
+      }
+      return true;
+    };
+    const pMsg3 = s3.session.handleText(incoming("steer-during-close", "m-r6-2c"));
+    await saveEntered3.promise;
+
+    const closing3 = s3.session.close();
+    saveGate3.resolve(true);
+    await closing3;
+    await pMsg3;
+    expect(s3.sends).toHaveLength(0);
+
+    const s3Restart = await createBoundStack({ persisted: s3.store.state });
+    await vi.waitFor(() => expect(s3Restart.sends.some((x) => x.text === "steer-during-close")).toBe(true));
+    await s3Restart.session.idle();
+    expect(s3Restart.sends[0]).toMatchObject({
+      text: "steer-during-close",
+      behavior: "steer",
+      messageId: "m-r6-2c",
+    });
+    expect(s3Restart.store.state.inFlight["a1"]).toBeUndefined();
+    await s3Restart.session.close();
+
+    // Sub-case D: pre-send ctx.save() failure on idle direct send -> rolls back inFlight & deliveries, never calls send, allows retry
+    const s4 = await createBoundStack();
+    await s4.session.idle();
+    s4.store.saveBehavior = (next) => next.deliveries["m-r6-2d"]?.state !== "claimed";
+    await s4.session.handleText(incoming("fail-claimed-save", "m-r6-2d"));
+
+    expect(s4.sends).toHaveLength(0);
+    expect(s4.store.state.inFlight["a1"]).toBeUndefined();
+    expect(s4.store.state.deliveries["m-r6-2d"]).toBeUndefined();
+    expect(s4.feishu.texts.at(-1)?.text).toContain("状态写盘失败");
+
+    s4.store.saveBehavior = null;
+    await s4.session.handleText(incoming("fail-claimed-save", "m-r6-2d"));
+    expect(s4.sends.map((x) => x.text)).toEqual(["fail-claimed-save"]);
+    await s4.session.close();
   });
 });
