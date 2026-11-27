@@ -408,3 +408,8 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 - **稳定 `messageId` 去重与直发统一入 `inFlight`**（`47d9e52`、`6b8a12d`）：利用 Paseo v0.8.0+ 磁盘持久化 `MessageReceipts`（无 TTL、校验 `activeTurnBehavior` 指纹），移除异步 `unsent`/`sendDispatched`，并将队列出队、空闲 `queue` 直发与 `steer`/`interrupt` 直发统一在发送前写入带稳定 `clientMessageId` 的 `inFlight`；无单独协议探测并在文档写明 `paseo >= 0.8.0` 依赖（`R5-1`, `R6-2`）。
 - **无卡回合与匿名回合收敛**（`6534bb8`、`26248e5`）：`seal_on_idle` 在无卡回合也补发中性终卡并支持建卡失败文本兜底；匿名回合经快照中性封口后不再误匹配后续 `t2` 或新发送后的迟到 `hookTurnEnded(null)`（`R5-3`, `R5-4`）。
 - **`/shell` 预落盘 `starting`、非阻塞关闭与宿主等待清理 Promise**（`16bb49e`、`index.server.ts`）：spawn 前落盘 `starting`（`logPath`）、子 shell 首行写 `.pid`、重启按 `.exit`/`.pid`/`.log` 找回、无 PID 时 `/shell kill` 诚实拒杀、`case "close"` 绝不等待 `shell.start`；`index.server.ts` 返回 `() => Promise<void>` 清理函数供 Paseo 宿主等待停机顺序完成（`R6-1`, `R4-1a`, `startup.test.ts`）。
+
+### 第七轮（发布前局部加固）处理摘要
+- **`/shell kill` PID 复用防误杀**（`2af660c`）：启动命令注入 `PASEO_FEISHU_JOB=<id>`；本进程直启且未退出子进程由 `liveChildren` 跟踪以保持全平台可靠终止；重启恢复任务仅在 Linux 读取 `/proc/<pid>/environ` 精确比对 `PASEO_FEISHU_JOB=<id>` 项，遇到不匹配、`/proc` 不可读或非 Linux 平台一律拒绝 `/shell kill` 并提示到宿主机核对（`test/shell.test.ts`, `R7-1`）。
+- **`steer`/`interrupt` 在途直发重启丢弃**（`58d04b8`）：`PersistedInFlight` 区分 `origin: "queue" | "direct_immediate"`；`queue` 出队与空闲 `queue` 直发保持重启放回 `queue[0]` 并依赖 `MessageReceipts` 幂等重放，而 `steer`/`interrupt` 直发在 `startup` 直接丢弃、标 `deliveries="rejected"` 并提示用户重发，不再延后变成普通排队消息（`R7-2`）。
+- **重启恢复已结束 `/shell` 任务先发结果后记 `notified`**（`R7-3`）：`shellRecoverStarting` 不再在发卡前预先持久化 `notified: true`，改为由 `sendShellResultEffect` 确认结果卡（或失败文本兜底）送达后在 `shellTail` 落盘 `notified: true`；`startup` 同步补发磁盘上 `endedAt !== null && !notified` 的未完成通知项，并以 `notifyingShellJobs` 防止同轮运行期并发重复派发。
