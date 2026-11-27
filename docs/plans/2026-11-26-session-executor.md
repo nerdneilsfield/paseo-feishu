@@ -1,6 +1,6 @@
 # `paseo-feishu` 串行执行器重构设计
 
-Plan status: draft（第三版·收缩版，2026-11-26；已完整吸收 `bd9d7a9b` 与 `5790b29c` 两轮审阅意见并删减过度设计机制，见第 12 节；仅设计，待复审确认后实施）。
+Plan status: implemented-v4（第四版·实施版，2026-11-26；已完整吸收第四轮复审 A1–A8 与 B1–B3，见第 12 节）。
 
 ---
 
@@ -23,7 +23,7 @@ Plan status: draft（第三版·收缩版，2026-11-26；已完整吸收 `bd9d7a
 | --- | --- | --- |
 | **事件推送与订阅** | 1. 插件 hook（`lifecycle/index.ts:193-227`、`lifecycle.ts:109-120`、`agent-manager.ts:2370-2373,2471,6282`）推送 `agent.turn_started`/`agent.turn_ended`（注意 `turnId` 类型为 **`string \| null`**）、`agent.permission_requested`/`agent.permission_resolved`、`agent.archived`（在 `closeAgentRuntime` 前发出，归档后确有迟到流事件）。<br>2. 客户端 `DaemonClient` + `createPaseoApi(daemonClient)`（`index.d.ts:514`、`daemon-client.ts:2024-2026`、`index.ts:619-625`）：`subscribeConnectionStatus` 注册时**同步**回调初值；`close()` 先 `api.dispose()` 再 `daemonClient.close()`；`timeline.subscribe` 推实时流，`timeline.refetch(tail, 50)` 按需读快照。 | 不设 2 秒周期轮询；连接态、5 类 hook（含 `turnId: null`）、timeline 流、受读槽保护的按需快照共同驱动状态机；`notifications.ts` 不过滤 `currentScope()`，由执行器按 `isTrackedAgent` 接纳。 |
 | **归档与发送窗口** | `agent-prompt.ts:413-438`、`messages.ts:1529-1544`：`unarchive` 默认 `true` 且外部发送不暴露 `unarchive: false`。 | 已知已归档由插件前置拦截；支持重选已归档的当前会话核实恢复；在途期间收到 `hookArchived` 不动 `inFlight`，由 `doneSend` 按回执诚实报告。 |
-| **权限应答定向回执** | `DaemonClient.respondToPermissionAndWait`（`daemon-client.ts:6901-6931`、`daemon-client.d.ts:1528`）在 `ownedSubscriptions`（v0.8.0+）连接上仅于 `respondToAgentPermission` 成功（含 `followUpPrompt` 启动调用后）收到 `session.ts:5722-5742` `delivery.reply` 定向回发的 `agent_permission_resolved`；失败或竞争落败时不回发并超时。<br>`paseo.ts` **严禁**在同一 `DaemonClient` 上调 `observeEvents(["agent_permission_resolved"])`，防止他端广播污染定向回执（`session.ts:2301,9437,9496`）。<br>另：OpenCode 权限/表单事件仅携带 `behavior: "allow" \| "deny"`（`opencode/v2/permissions.ts:22-30`），无答案内容。 | **不用 `confirming` 猜测窗口**。以定向回执判本地胜出；超时且刷新已消失、无领域解决事件时写中性 **`unconfirmed`（“请求已处理，结果待核对”）**。OpenCode 并发提交不同答案且领域事件先到时无法区分，列为已知限制。 |
+| **权限应答定向回执** | `DaemonClient.respondToPermissionAndWait`（`daemon-client.ts:6901-6931`、`daemon-client.d.ts:1528`）在 `ownedSubscriptions`（v0.8.0+）连接上仅于 `respondToAgentPermission` 成功（含 `followUpPrompt` 启动调用后）收到 `session.ts:5722-5742` `delivery.reply` 定向回发的 `agent_permission_resolved`；失败或竞争落败时不回发并超时。<br>`paseo.ts` **严禁**在同一 `DaemonClient` 上调 `observeEvents(["agent_permission_resolved"])`，防止他端广播污染定向回执（`session.ts:2301,9437,9496`）。<br>另：OpenCode 权限/表单事件仅携带 `behavior: "allow" \| "deny"`（`opencode/v2/permissions.ts:22-30`），无答案内容。 | **不用 `confirming` 猜测窗口**。以定向回执判本地胜出；超时且刷新已消失（含 OpenCode 仅携带 `behavior` 的模糊领域事件）时统一写中性 **`unconfirmed`（“请求已处理，结果待核对”）**，绝不猜写具体答案。 |
 | **`followUpPrompt` 与权限清理** | 仅 Codex `plan` `allow` 与空闲态异步 `question` `allow` 返回 `followUpPrompt`（`codex-app-server-agent.ts:5336-5375`）；活跃回合内提问走 `steerActiveTurn`。`permission-response.ts:36` 不等 `promptStart.started`，`agent-manager.ts:4058` 先发 `permission_resolved` 且桌面端应答无发往插件的定向回执。<br>另：`session.ts:9202-9214` 对人类消息设 `activeTurnBehavior: "interrupt"` 与 `clearPendingPermissions: true`；`turn_started` 回执前等待 `waitForAgentRunStartWithTimeout`（`agent-prompt.ts:317`）；存在不发 `turn_started` 的 `out_of_band` 命令（`agent-prompt.ts:135-147`）。 | 删除 `pendingFollowUp`；收窄 `followUpWait` 为“无活跃回合 + `plan`/`question` + 非 `deny`”并移至 **`TargetOps`**；发送路径均经 `refresh()` 检查 `abortIfPendingPermissions`（跨进程竞态窗口列为已知限制）。 |
 | **SDK 去重与回调限时** | `@larksuite/channel 0.7.1`（`dist/index.mjs:5207-5229,6356-6360`）：`cardActionId` 为 `${tag}\|${name}\|${option}\|${valuePart}`（**不含 `formValue`**），`guardAction` 在 `finally` 恒入 12h `seenCache`；飞书回调 3 秒上限（`channel.ts` `CARD_ACTION_TIMEOUT_MS = 2500`）。 | 被点过的按钮 token 当步退休；PATCH 明确拒收保其余未点按钮、超时保新旧未点按钮；写卡中再次换卡靠 `pendingRotate` 串行。 |
 
@@ -47,7 +47,7 @@ Plan status: draft（第三版·收缩版，2026-11-26；已完整吸收 `bd9d7a
 
 ### 4.1 持久化状态 `PersistedState`（`contracts.ts` / `store.ts`）
 在现有 `version: 1` 格式上向后兼容地新增两项：
-- `inFlight: Record<string, QueuedMessage>`（`.optional()`，加载旧文件补 `{}`，不改 `version`）；
+- `inFlight: Record<string, PersistedInFlight>`（`QueuedMessage & { unsent?: true }`，`.optional()`，加载旧文件补 `{}`，不改 `version`；第 1 阶段持久化带 `unsent: true`，连接复核后再剥离 `unsent`）；
 - `decidedPermissions[reqId].decision` 新增 `"unconfirmed"` 枚举值。
 
 ### 4.2 第一层状态：`TargetOps`（按 `agentId`）与唯一 `RequestRecord`（按 `requestId`）
@@ -91,6 +91,13 @@ export interface RequestCardView {
   finalCard: FeishuCard | null; // 终态、归档或切换过期时均写入最终卡面，供防覆盖补写
 }
 
+export interface RetiredRequestCard {
+  messageId: string | null;
+  sendOpId: OpId | null;
+  rotateOpId: OpId | null;
+  finalCard: FeishuCard;
+}
+
 export interface RequestRecord {
   readonly requestId: string;   // state.requests 以 requestId 为唯一主键
   readonly agentId: string;
@@ -100,10 +107,12 @@ export interface RequestRecord {
   lifecycle: RequestLifecycle;
   activeOpId: OpId | null;
   submitted: { response: AgentPermissionResponse; outcome: "allow" | "deny" | "answered"; detail?: string } | null;
+  observedResolution: { kind: "match" | "mismatch" | "ambiguous"; resolution?: AgentPermissionResponse; agentTitle: string } | null;
   card: RequestCardView;
+  retiredCards: RetiredRequestCard[];
 }
 ```
-> 当 `RequestRecord` 落入 `"settled"`/`"archived"` 且 `card.sendOpId === null && card.rotateOpId === null` 时从 `state.requests` 移除（若仍有在途发卡/换卡则待其结清覆盖后再删）。
+> 当 `RequestRecord` 落入 `"settled"`/`"archived"` 且 `card.sendOpId === null && card.rotateOpId === null && retiredCards.length === 0` 时从 `state.requests` 移除（若仍有在途发卡/换卡或已退位旧卡未结清，则待其覆盖终态后再删）。
 
 ### 4.3 第二层状态：`BoundView` 与顶层状态
 
@@ -200,7 +209,7 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 ### 6.1 启动闸门（`startupDone`）与遗留 `inFlight`
 1. `createSession` 早于 `channel.start` 执行：`await store.load()`；若 `persisted.binding?.agentId` 非空则立即装入 `BoundView(view: "unknown")`；快照 `startupLeftovers = Object.entries(persisted.inFlight)`；设 `startupDone = false`；注册 `paseo.onConnectionState` 写入初始 `connected`；投递 `startup`。
 2. `startupDone === false` 时不允许推进队列与发 `readTimeline`；早到文字按 `unknown` 规则安全入队或提示。
-3. `startup` 步骤：删除仍匹配 `startupLeftovers` 的 `inFlight` 并 `await ctx.save()`（失败置 `saveRetryPending = true`），发送“服务重启前有一条排队消息处于发送中状态，可能已发出，未重发（请到 Paseo 核对）：「…」”；存在未完结 `shellJobs` 则启 2 秒轮询；置 `startupDone = true`；若在线且未归档立即启动观测；调 `stepTail(ctx)`。
+3. `startup` 步骤：遍历仍匹配 `startupLeftovers` 的 `inFlight`——若 `item.unsent === true`（确定未发出），剥离 `unsent` 放回 `queue[0]`；否则删除并发送“服务重启前有一条排队消息处于发送中状态，可能已发出，未重发（请到 Paseo 核对）：「…」”；统一 `await ctx.save()`（失败置 `saveRetryPending = true`）；存在未完结 `shellJobs` 则启 2 秒轮询；置 `startupDone = true`；若在线且未归档立即启动观测；调 `stepTail(ctx)`。
 
 ### 6.2 连接变化、观测生命周期与 `doneReadTimeline`
 - **断线 `paseoConnection(false)`**：置 `connected = false`；非归档 `bound` 退订 timeline、递增 `observationId`、置 `established = false`、`view = "unknown"`、`dirty = false`；保留 `bound.turn`、`bound.sent`、`ops.followUpWait`、`snapshotPendingIds` 与队列。
@@ -223,26 +232,26 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 2. **步骤 1（`tryAdvance`）**：满足 `startupDone && connected && !switching && bound?.view === "ready" && !ops.archived && !ops.writeSlot && !persisted.inFlight[agentId] && !isBusy && queue.length > 0 && now() >= ops.advanceAfter` 时，占 `ops.writeSlot = opId1`，**消息暂留 `queue[0]`、不写 `inFlight`、不设 `bound.sent`**，派发只读预检效果 `precheckSend(agentId)`（执行 `handle.refresh()` 确认未归档、无待处理权限、空闲）。
 3. **步骤 2（`donePrecheckSend(opId1)`）**：
    - 若失败（`precheck_failed` / `busy` / `pending_permission` / `not_connected` / `archived` / `not_found`）：释放 `writeSlot`；`queue[0]` 从未进 `inFlight`（彻底消除确定未发出却在写盘失败重启后被丢弃的问题！）；`busy`/`pending_permission` 设退避 500ms、`precheck_failed` 设退避 1500ms 并触发快照；`archived`/`not_found` 按对应规则清理。
-   - 若通过：检查期间未归档且仍在同视图空闲且 `queue[0]` 仍在（若期间来了新回合或新审批则释槽跳过等待下次唤醒），取出 `queue[0]` 放入 `persisted.inFlight[agentId]`，调 `await ctx.save()`：
-     - **`false`**：放回 `queue[0]`、删 `inFlight`、释槽、调 `scheduleAdvanceBackoff(ctx, ops, 2000)`、只提示一次写盘失败，**不派发 `dispatchSend`**；
-     - **`true`**：转移 `ops.writeSlot = sendOpId`、设 `bound.sent = { opId: sendOpId, armedAtSeq: state.eventSeq, sendSettledSeq: null }`、记录 `ops.inFlightSend`、派发 `dispatchSend(text, behavior)`（直接 `handle.send()`）。
+   - 若通过：在排除自身 `writeSlot(opId1)` 的前提下复核（`isBusy(state, bound, { ignoreWriteOpId: opId1 })`）期间未归档且仍在同视图空闲且 `queue[0]` 仍在（若期间来了新回合或新审批则释槽跳过等待下次唤醒），取出 `queue[0]` 以两阶段持久化写入 `persisted.inFlight[agentId]`：
+     - 第 1 阶段先写带 `{ ...item, unsent: true }` 的 `inFlight` 并 `await ctx.save()`：若 `false` 放回 `queue[0]`、删 `inFlight`、释槽、调 `scheduleAdvanceBackoff(ctx, ops, 2000)` 并报错，不派发；
+     - 第 1 阶段写盘期间若已断线/关闭/归档：释放内存 `inFlight`（非归档则放回 `queue[0]`）并尝试 `await ctx.save()`，即使该回滚写盘也失败并随即重启，磁盘上保留的 `unsent: true` 也会在启动时恢复到 `queue[0]`；
+     - 第 2 阶段连接复核通过后剥离 `unsent` 正式占位并 `await ctx.save()`（失败则放回 `queue[0]` 置 `saveRetryPending = true` 并退避）：成功后转移 `ops.writeSlot = sendOpId`、设 `bound.sent`、派发 `dispatchSend(text, behavior)`。
 
 ### 6.4 发送结果结清（`doneSend`）
-- **第一段（无条件）**：按 `opId` 释 `writeSlot`、清 `ops.inFlightSend`：
+- **第一段（无条件，含 `ops.archived === true`）**：按 `opId` 释 `writeSlot`、清 `ops.inFlightSend`：
   - **队列发送 (`dispatchSend`)**：取 `item = persisted.inFlight[agentId]`：
     - `ok`：删 `inFlight` 并 `await ctx.save()`（失败置 `saveRetryPending = true` 并额外发一次“状态写盘失败，请检查磁盘”提醒）；若 `ops.archived` 报“归档前已在途的排队消息「…」已被 Paseo 受理（该会话可能已自动取消归档），请到 Paseo 核对”。
-    - `not_connected` / `rejected`：**确定未发出**，若 `!ops.archived && item` 均在删 `inFlight` 时处理——`not_connected` 放回 `queue[0]` 并 `await ctx.save()`（失败记重试）等重连；`rejected` 删 `inFlight` 并报告被拒未发送。
+    - `not_connected` / `rejected` / `archived` / `not_found`：**确定未发出**，无论是否 `ops.archived` 均须立刻结清 `inFlight`——`not_connected` 删 `inFlight` 并将 `item`（去 `unsent`）放回 `queue[0]` + `await ctx.save()`（失败置 `saveRetryPending = true`），若 `ops.archived` 额外告知确定未发出且已退回队列；`rejected`/`archived`/`not_found` 删 `inFlight` 并如实报告未发出。
     - `unknown`（`handle.send()` 超时/异常）：**可能已发出**，删 `inFlight`、`await ctx.save()`，**绝不重发**，提示“结果不确定，未自动重发”。
   - **直发 (`directSend`)**：
     - `fromQueueModeDirect && (reason === "busy" || reason === "pending_permission")` 且 `!ops.archived`：先写入内存 `queue[agentId].unshift(item)` 与 `deliveries[msgId] = { state: "accepted", at: now() }`，**再调 `const ok = await ctx.save()`**——若 `ok` 则调用 **`scheduleAdvanceBackoff(ctx, ops, 500)`**、触发快照并提示已排入队首（第 1 条）；若 `!ok` 则回滚 `queue.shift()` 与 `deliveries = "rejected"` 并报错“状态写盘失败，消息未入队，请稍后重试”。
-    - `steer`/`interrupt` 遇 `pending_permission` / `precheck_failed` / `busy` / `rejected` / `not_found` / `archived` / `not_connected`：置 `deliveries = "rejected"` + `await ctx.save()`，如实报错；`unknown` 置 `"unknown"` 报不确定；`ok` 置 `"accepted"`（若未设 `bound.sent` 即已并入活跃回合，否则记受理）。
-- **第二段（同视图同代次）**：
-  - `result.ok === true` 且 `bound.sent?.opId === opId`：记录 `bound.sent.sendSettledSeq = state.eventSeq`，置 `bound.dirty = true` 并调用现有 `scheduleRead(ctx, bound)`（断线则等待重连首次快照），确保 `out_of_band` 与断线期间完成的回合可自动清除 `bound.sent`；
-  - `result.reason === "unknown"`：清匹配 `bound.sent`，非归档 `bound.view` 置 `"unknown"` 触发快照核对；
-  - 其余失败：清匹配 `bound.sent`，对 `precheck_failed`/`pending_permission`/`busy` 置 `dirty = true` 调 `scheduleRead`；最后调 `stepTail(ctx)`。
+    - `queue` 直发与 `steer`/`interrupt` 的其余全部结果：`unknown` 置 `deliveries = "unknown"` + 提示不确定（不重发）；`not_connected` / `pending_permission` / `precheck_failed` / `busy` / `rejected` / `not_found` / `archived` 均置 `deliveries = "rejected"` + `await ctx.save()` 并如实反馈；`ok` 置 `"accepted"`（若未设 `bound.sent` 即已并入活跃回合，否则记受理）。
+- **第二段（同 `agentId` 未归档）**：
+  - 若已切到同 `agentId` 的新代次（`bound.generation !== label.generation`，例如 `A->B->A` 期间 `/goal pause` 在途）：释槽后调 `wakeBoundOnStaleSlotRelease` 唤醒当前绑定的 `stepTail`/观测（`A2`）。
+  - 同代次：`result.ok === true` 且 `bound.sent?.opId === opId` 记 `sendSettledSeq = state.eventSeq`、`dirty = true` 并调 `scheduleRead(ctx, bound)`；`unknown` 清 `bound.sent` 并置 `view = "unknown"` 触发快照；其余失败清 `bound.sent`、按需触发快照并调 `stepTail(ctx)`。
 
 ### 6.5 请求生命周期（按 `requestId` 唯一一条记录 + 定向回执）
-1. **发卡/补发 `ensureRequestCard`**：过滤已决与已归档；`in_flight` 绝不覆盖；同代次 `open` 且 `card.status ∈ {"sending", "active", "rotating", "fallback_text"}` 跳过（避免兜底文本刷屏）；`expired`/`none`/跨代次则复用同记录发新卡。`doneRequestCardSend` 失败置 `"fallback_text"` 发文本提醒；成功时优先处理 `pendingFinalCard` 与 `pendingRotate`。
+1. **发卡/补发 `ensureRequestCard`**：过滤已决与已归档；`in_flight` 绝不覆盖；同代次 `open` 且 `card.status ∈ {"sending", "active", "rotating", "fallback_text"}` 跳过（避免兜底文本刷屏）；`expired`/`none`/跨代次（`A->B->A`）则复用同记录重置 `rec.card` 并发新卡，且若旧卡仍有在途 `sendOpId`/`rotateOpId` 移入 `rec.retiredCards` 保留其 `messageId` 与 `finalCard`，待旧 send/PATCH 返回后补写过期终态（`A3`）。`doneRequestCardSend` 失败置 `"fallback_text"` 发文本提醒；成功时优先处理 `pendingFinalCard` 与 `pendingRotate`。
 2. **点击/校验/串行 `rotateRequestCard`**：被点 token `t_clicked` 首先从 `activeTokens` 移入 `retiredTokens`（SDK 12h 去重）。若需换卡而正值 `sending`/`rotating`，挂进 `card.pendingRotate` 串行执行。`doneRequestCardRotate` 分 4 类：
    - ① 成功且仍同代次 `open`：退休 `unclickedOldTokens`，消费 `pendingRotate` 或置 `"active"`；
    - ② 明确 HTTP 拒收：收回 `newTokens`，保留 `unclickedOldTokens`，提示当前按钮已不可复用可点其余按钮或回 Paseo；
@@ -251,8 +260,8 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 3. **`respondToPermissionAndWait` 与 `settleRequest`**：
    - `paseo.respondPermission` 先 `refresh()`（不在返 `not_pending`）；支持 `ownedSubscriptions` 时调 `daemonClient.respondToPermissionAndWait(..., 5000)`：收到定向回执返 `{ ok: true }`；超时二次 `refresh()` 见仍 pending 返 `"failed"`、已消失返 `"unconfirmed"`、断线错返 `"unknown"`（旧 daemon 仅做 `respond + refresh` 判 `"unconfirmed"`/`"failed"`）。
    - 统一 `settleRequest(ctx, rec, outcome, detail, cardOutcome)`：**先取出 `const pendingOpId = rec.activeOpId` 再置 `rec.activeOpId = null`**；置 `"settled"`、吊销 token、写 `decidedPermissions` + `await ctx.save()`、清 `snapshotPendingIds`、消费 `pendingOpId` 的 `respond` toast；构造 `finalCard = cards.permissionResolved({ agentTitle, outcome: cardOutcome, detail })`，写入 `rec.card.finalCard`，仅当 `card.status !== "expired" && card.status !== "finalized"` 时更新卡面；仅当 `card.sendOpId === null && card.rotateOpId === null` 时从 `state.requests` 移除（否则待其返回覆盖终态后再移）。
-   - 路径 A（`hookPermissionResolved` / `timelineEvent(permission_resolved)`）：先检查 `isTrackedAgent(state, agentId)`；`open` → `resolved_elsewhere`；`in_flight` → `matchesLocalPermissionResponse` 匹配用本地、不匹配用 `resolved_elsewhere`。
-   - 路径 B（`doneRespondPermission(opId)`）：严验 `rec?.lifecycle === "in_flight" && rec.activeOpId === opId`；`ok` → 本地结果；`not_pending` → `resolved_elsewhere`；`unconfirmed` → `settleRequest(..., "unconfirmed", "请求已处理，结果待核对", "unconfirmed")`；失败 → 按已归档/切走(`expired` 不调 rotate)/同代次活跃卡(`rotateRequestCard`)/同会话无活卡(`ensureRequestCard` 重发) 4 分流恢复。
+   - 路径 A（`hookPermissionResolved` / `timelineEvent(permission_resolved)`）：先检查 `isTrackedAgent(state, agentId)`；**无 `rec` 且属已追踪 agent（如切走后外部解决未发卡请求，B3）→ 记入 `decidedPermissions` 并按 §6.5.4 评估 `followUpWait`**；`open` → `resolved_elsewhere`；`in_flight` → `classifyPermissionResolution` 若为 `mismatch` 立即 `resolved_elsewhere`，若为 `match`/`ambiguous`（含 OpenCode 仅发 `{ behavior }`）记入 `observedResolution` 继续等待定向回执。
+   - 路径 B（`doneRespondPermission(opId)`）：严验 `rec?.lifecycle === "in_flight" && rec.activeOpId === opId`；`ok` → 获定向回执写本地答案；`not_pending` → `resolved_elsewhere`；`unconfirmed` 或 `failed` 且 `rec.observedResolution !== null`（含 OpenCode ambiguous 无定向回执，A4）→ `settleRequest(..., "unconfirmed", "请求已处理，结果待核对", "unconfirmed")`；其余失败 → 按已归档/切走(`expired` 不调 rotate)/同代次活跃卡(`rotateRequestCard`)/同会话无活卡(`ensureRequestCard` 重发) 4 分流恢复。
 4. **`TargetOps.followUpWait`**：仅在 `!ops.archived && 决议非 "deny" && (plan || question) && 无已知活跃回合` 时武装并挂 `followUpWaitDue(agentId, opId)`；仅由**确认开启的新回合**、`hookArchived` 或到期清除（无关/旧回合不触发清理）。
 
 ### 6.6 回合开始、回复卡节流与回合结束
@@ -261,7 +270,7 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 - **`hookTurnEnded(agentId, title, turnId: string | null, outcome)`**：仅当前绑定且非归档时处理：
   - 去重记入 `persisted.notified`（`turnId !== null` 用 `${agentId}:${turnId}`；`turnId === null` 且有未封口 `bound.turn` 用 `${agentId}:anon:${bound.turn.startedSeq}`）并 `await ctx.save()`；
   - **有 `turnId` 与无 `turnId` 一致，只要匹配未封口 `bound.turn`（`bound.turn.id === turnId || bound.turn.id === null`）均当步立即封口**：置 `bound.turn.sealed = true` 与 `bound.lastTurnSealedSeq = state.eventSeq`；
-  - **仅当 `bound.sent` 所对应的回合确实由本次结束后（`bound.turn && bound.turn.startedSeq >= bound.sent.armedAtSeq`，或空闲直发极速回合 `bound.turn === null && turnId !== null && turnId !== bound.lastEndedTurnId && outcome.kind !== "canceled"`）** 才清 `bound.sent = null`；
+  - **仅当 `bound.sent` 所对应的回合确实由本次结束后（`bound.turn && bound.turn.startedSeq >= bound.sent.armedAtSeq`，或空闲直发极速回合 `(!bound.turn || bound.turn.sealed) && turnId !== null && turnId !== bound.lastEndedTurnId && outcome.kind !== "canceled"`，B2）** 才清 `bound.sent = null`；
   - 若 `turnId !== null` 记 `lastEndedTurnId = turnId` 并派发 `readFinalText`；最后立即调 `stepTail(ctx)` 推进队列下一条。
 
 ### 6.7 会话切换、归档、`/shell`、卡片鉴权与 `close()`
@@ -303,7 +312,7 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
   1. 删 `saveRetryDue` 定时器与 `saveRetryAttempt` 指数退避（全量覆盖写下次自然带齐，极少数 `doneSend(ok)` 删 `inFlight` 失败改提示检查磁盘）；
   2. 删 `sendAckDue` 定时器与 `SentTracker` 膨胀字段（`hadActiveTurnAtSend`、`lastEndedTurnIdAtSend`、`ackDueFired`），改用 3 字段 `{ opId, armedAtSeq, sendSettledSeq }` + 现有 `scheduleRead` 与确定信号清除；
   3. 延续第二版删减：`confirming`、`permissionConfirmDue`、`authoritative`、`pendingFollowUp`。
-- **明确保留的 6 项轻量机制（均有唯一可达失败场景）**：`advanceRetryDue`（退避窗口短于快照返回）、`precheckSend` 拆分（防未发消息写进 `inFlight` 后写盘失败重启误丢）、`pendingRotate`（PATCH 在途二次点击 12h 锁死）、`fallback_text`（防降级文本每 1 秒刷屏）、`archivedAtSeq`（防切换验证与归档竞态覆盖）、`TargetOps.followUpWait`（防桌面批准后 `A->B->A` 抢跑）。
+- **明确保留的 6 项轻量机制（均有唯一可达失败场景）**：`advanceRetryDue`（快照先于退避到期）、`precheckSend` 拆分（防未发消息写进 `inFlight` 后写盘失败重启误丢）、`pendingRotate`（PATCH 在途二次点击 12h 锁死）、`fallback_text`（防降级文本每 1 秒刷屏）、`archivedAtSeq`（防切换验证与归档竞态覆盖）、`TargetOps.followUpWait`（防桌面批准后 `A->B->A` 抢跑）。
 
 ---
 
@@ -320,10 +329,10 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 
 | 上游限制与源码依据 | 不可消除窗口与表现 | 用户文档与运行时可见提示文案 |
 | --- | --- | --- |
-| **1. 空闲核对到发送抵达之间桌面端新开回合或新审批**（`session.ts:9202-9214`） | Paseo 外部发送接口无服务端原子 `idleOnly` / `abortIfPendingPermissions`；本地 `refresh()` 看到空闲后的数毫秒内若桌面端恰好新开回合或弹出权限，发送抵达后 daemon 会按 `interrupt` 打断并执行 `clearPendingPermissions`。仅当预检时就已检测到忙/待审批才会退回队首。 | 用户文档与 `/behavior` 说明明确标注：“注意：桌面端同时操作同一会话存在数毫秒并发窗口，刚到达的请求或新回合可能被当次发送覆盖。” |
+| **1. 空闲核对到发送抵达之间桌面端新开回合或新审批**（`session.ts:9202-9214`） | Paseo 外部发送接口无服务端原子 `idleOnly` / `abortIfPendingPermissions`；本地 `refresh()` 看到空闲后在执行器等待、写盘与网络投递之间若桌面端恰好新开回合或弹出权限，发送抵达后 daemon 会按 `interrupt` 打断并执行 `clearPendingPermissions`。仅当预检时就已检测到忙/待审批才会退回队首。 | 用户文档与 `/behavior` 说明明确标注：“注意：桌面端同时操作同一会话存在并发窗口，刚到达的请求或新回合可能被当次发送覆盖。” |
 | **2. Paseo 发送无 `unarchive: false`**（`agent-prompt.ts:413`） | 写入 `inFlight` 后到 `handle.send()` 抵达之间若发生归档，daemon 会自动取消归档并执行。 | 归档时有在途消息提示：“注：有 1 条消息在归档前已开始发送，结果将在返回后告知（若已被 Paseo 受理，该会话可能已自动取消归档）。”`doneSend(ok)` 后告知：“归档前已在途的消息已被 Paseo 受理（该会话可能已自动取消归档），请到 Paseo 核对。” |
-| **3. 桌面端批准与 `followUpPrompt` 启动之间**（`agent-manager.ts:4058`、`permission-response.ts:36`） | 桌面端批准 `plan`/`question` 无发往插件的定向回执，且 `startAgentRun` 无 1500ms 启动完成上限保证；超过 1500ms 窗口的极慢冷启动仅能依赖下次 `precheck` 时服务端已登记运行。 | 用户文档注明：“桌面端刚批准计划后若立即跨会话切换并队列续发，极端慢启动场景可能与后续回合交叉。” |
-| **4. OpenCode 事件仅带 `behavior` 无答案摘要**（`opencode/v2/permissions.ts:22-30`） | 飞书提交 OpenCode 表单答案 A 与桌面端并发提交不同答案 B 且领域事件（仅含 `behavior: "allow"`）早于定向回执到达时，无法区分差异，飞书卡片可能显示 A 的摘要。 | 文档与交互提示标注：“若同时在飞书与 Paseo 桌面端应答同一提问，最终提交内容以 Paseo 界面记录为准。” |
+| **3. 桌面端批准与 `followUpPrompt` 启动之间**（`agent-manager.ts:4058`、`permission-response.ts:36`） | 桌面端批准 `plan`/`question` 无发往插件的定向回执，且 `startAgentRun` 无 1500ms 启动完成上限保证；超过 1500ms 窗口的极慢冷启动仅能依赖下次 `precheck` 时服务端已登记运行。 | 用户文档注明：“桌面端刚批准计划后若后续 `followUpPrompt` 极慢冷启动超过等待窗口，无论是否切换会话，排队续发都可能与后续回合交错。” |
+| **4. OpenCode 事件仅带 `behavior` 无答案摘要**（`opencode/v2/permissions.ts:22-30`） | 飞书提交 OpenCode 表单答案 A 与桌面端并发提交不同答案 B 且领域事件（仅含 `behavior: "allow"`）早于定向回执到达时，无定向回执无法区分答案内容，飞书统一写入中性 `unconfirmed`（不猜写具体答案）。 | 文档与交互提示标注：“若同时在飞书与 Paseo 桌面端应答同一提问且未获定向确认回执，飞书卡片仅显示“请求已处理，结果待核对”，最终提交内容以 Paseo 界面记录为准。” |
 
 ---
 
@@ -363,7 +372,7 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 | 来源与问题 | 结论 | 第三版处理方式 / 删除内容 / 已知限制说明 |
 | --- | --- | --- |
 | `bd9d7a9b` #3：`precheck_failed` 回队首写盘失败时重启仍丢消息 | **处理** | 出队拆分为 `precheckSend` → `save(inFlight)` → `dispatchSend`：预检失败时消息未离开 `queue[0]`，消除重启误清风险（§6.3, T25）。 |
-| `bd9d7a9b` #4 / `5790b29c` #9：`refresh()` 空闲后桌面开新回合的跨进程窗口；`fromQueueModeDirect` 漏 `scheduleAdvanceBackoff` 与 `deliveries` 写盘序 | **处理+已知限制** | `doneSend` 改“先改内存 `unshift`+`accepted` 再写盘，失败回滚；成功必调 `scheduleAdvanceBackoff`”；声明 `deliveries="claimed"` 写盘失败继续发送规则；`refresh()` 后到 daemon 抵达间的数毫秒跨进程打断/清审批窗口写进 §9.2 与用户提示文案（§5.2, §6.4, §9.2, T26）。 |
+| `bd9d7a9b` #4 / `5790b29c` #9：`refresh()` 空闲后桌面开新回合的跨进程窗口；`fromQueueModeDirect` 漏 `scheduleAdvanceBackoff` 与 `deliveries` 写盘序 | **处理+已知限制** | `doneSend` 改“先改内存 `unshift`+`accepted` 再写盘，失败回滚；成功必调 `scheduleAdvanceBackoff`”；声明 `deliveries="claimed"` 写盘失败继续发送规则；`refresh()` 后到 daemon 抵达间的跨进程打断/清审批窗口写进 §9.2 与用户提示文案（§5.2, §6.4, §9.2, T26）。 |
 | `bd9d7a9b` #5：OpenCode 事件仅带 `behavior` 无法区分并发答案 | **列为已知限制** | 不追复杂机制，将 OpenCode 并发提交不同答案且领域事件先到场景写进 §2 与 §9.2（卡片/文档提示以 Paseo 界面为准）。 |
 | `bd9d7a9b` #6 / `5790b29c` 补充：迟到旧 `turn_started` 清 `followUpWait` | **处理** | `hookTurnStarted` 与 `timelineEvent(turn_started)` 必须先拦截归档、已结 `turnId`、封口后无 id 与同 id 重复事件，仅开启真新回合时才清 `ops.followUpWait`（§6.6, T08）。 |
 | `bd9d7a9b` #8：`eventSeq` 仅归档递增导致取消归档重选 `startedSeq === archivedAtSeq` 被拒 | **处理** | §3 规定每步固定 `state.eventSeq += 1`；`doneVerifySwitch` 改严格校验 `ops.archivedAtSeq > label.startedSeq`（§3, §6.7, T30）。 |
@@ -375,3 +384,19 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 | `5790b29c` #3：无关 agent hook 写满 `decidedPermissions` 并泄漏 `TargetOps` | **处理** | 新增 `isTrackedAgent` 守卫：无关 agent hook 一律丢弃不落盘不分配 `TargetOps`（§5.1, §6.5, §6.6, §6.8, T30）。 |
 | `5790b29c` #4（小疏漏）：`settleRequest` 先清 `activeOpId` 后消费 `opRecords` | **处理** | 调整顺序先保存 `pendingOpId` 再清空 `rec.activeOpId`（§6.5.3）。 |
 | 用户 & 双审 `§三`：`saveRetryDue` 指数退避过度设计 | **删除** | 删除 `saveRetryDue` 与 `saveRetryAttempt` 指数退避，保留 `saveRetryPending` 在后续常规写盘/重连顺带覆盖（`doneSend(ok)` 删 `inFlight` 失败加发提示）（§3, §8.2, T24）。 |
+
+### 第四轮（第三版复审）处理表
+
+| 编号与来源 | 问题 | 第四版修正与对应实现/验收 |
+| --- | --- | --- |
+| A1（GPT） | `inFlight` 第 1 阶段写盘后派发前断线，若退回写盘失败并先重启，确定未发出的消息会被启动清理丢掉 | 新增 `PersistedInFlight.unsent?: true` 与两阶段 `ctx.save()`（§4.1, §6.1, §6.3, `V4-A1`）。 |
+| A2（GPT） | `/goal pause` 等无回合命令在途期间 `A->B->A`，旧代次 `doneSend` 释槽未唤醒当前绑定 `stepTail`/观测 | `doneSend` 第二段遇同 `agentId` 旧代次调用 `wakeBoundOnStaleSlotRelease`（§6.4, `V4-A2`）。 |
+| A3（GPT） | 换 token PATCH 在途时 `A->B->A` 补发新卡覆盖 `rec.card`，旧卡 `messageId` 与过期终态丢失 | 新增 `RequestRecord.retiredCards` 保存旧卡 `messageId`/`sendOpId`/`rotateOpId`/`finalCard`（§4.2, §6.5.1, `V4-A3`）。 |
+| A4（GPT） | OpenCode 领域事件仅带 `{ behavior }` 无答案时，缺定向回执仍写飞书答案与 §9.1 冲突 | `classifyPermissionResolution` 判 `"ambiguous"`；无定向回执时统一写中性 `unconfirmed`（§2, §6.5.3, §9.2, `V4-A4`）。 |
+| A5（GPT） | `ops.archived` 分支未结清 `rejected`/`not_connected` 的在途 `dispatchSend`，恢复后 `inFlight` 卡住 | `dispatchSend` 确定未发出分支脱离 `!ops.archived` 限制，无条件清理 `inFlight`（§6.4, `V4-A5`）。 |
+| A6（GPT） | 空闲 `queue` 直发遇 `unknown`/`not_connected` 缺终态记账与用户提示 | 补齐 `queue` 模式 `directSend` 的 `unknown`/`not_connected` 终态写入与提示（§6.4, `V4-A6`）。 |
+| A7（GPT） | §8.2 `advanceRetryDue` 括号理由写反 | 改为“（快照先于退避到期）”（§8.2）。 |
+| A8（GPT） | §9.2 删“数毫秒”，审批慢启动文案去掉“跨会话切换”前提 | 已移除“数毫秒”及“跨会话切换”前提，并在 `/behavior` 同步展示并发窗口提示（§9.2, §12）。 |
+| B1（Gemini） | `donePrecheckSend` 复核 `isBusy` 时未排除自身 `writeSlot(opId)` 会恒忙 | `isBusy` 增加 `{ ignoreWriteOpId }` 参数并在 `donePrecheckSend` 传入 `opId`（§6.3, `V4-B1`）。 |
+| B2（Gemini） | `hookTurnEnded` 极速空闲回合在已封口 `TurnCard` 留存时仍判 `bound.turn === null` | 放宽为 `(!bound.turn || bound.turn.sealed)`（§6.6, `V4-B2`）。 |
+| B3（Gemini） | 非当前绑定且尚未发卡的已追踪 agent 收 `hookPermissionResolved` 需照常记账与评估等待 | 无 `rec` 时写入 `decidedPermissions` 并调用 `shouldArmFollowUpWait`（§6.5.3, `V4-B3`）。 |
