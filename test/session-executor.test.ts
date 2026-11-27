@@ -3334,9 +3334,10 @@ describe("session executor acceptance T01-T30 & V4", () => {
       await sRestart3.session.close();
     }
 
-    // Sub-case C: startupDirectNotice sendText fails -> inFlight still cleared, error logs only metadata (no raw user text), queue/steer/interrupt are NOT blocked
+    // Sub-case C: startupDirectNotice and sendText HTTP 400 echoing folded text never leak tokens; queue/steer/interrupt are NOT blocked
     {
-      const secretText = "urgent-stop ghp_1234567890secretPAT";
+      const secretText = "urgent-stop\nghp_1234567890secretPAT";
+      const queuedSecret = "queued-line1\nghp_queueSecretToken999";
       const initFail = emptyState();
       initFail.binding = {
         chatId: CHAT,
@@ -3371,7 +3372,22 @@ describe("session executor acceptance T01-T30 & V4", () => {
             const orig = feishu.sendText.bind(feishu);
             feishu.sendText = async (chatId, text) => {
               if (text.includes("重启前的打断/插话消息")) {
-                throw new Error(`feishu temporary error: ${text}`);
+                throw Object.assign(new Error(`HTTP 400 echo: ${text}`), {
+                  response: {
+                    status: 400,
+                    data: { code: 230001, msg: `invalid text: ${text}` },
+                    headers: { "x-tt-logid": "logid-400" },
+                  },
+                });
+              }
+              if (text.includes("排队中")) {
+                throw Object.assign(new Error(`HTTP 400 queue echo: ${text}`), {
+                  response: {
+                    status: 400,
+                    data: { code: 230002, msg: `bad queue text: ${text}` },
+                    headers: { "x-tt-logid": "logid-401" },
+                  },
+                });
               }
               return orig(chatId, text);
             };
@@ -3388,12 +3404,19 @@ describe("session executor acceptance T01-T30 & V4", () => {
               line.includes("startupDirectNotice") &&
               line.includes("m-r7-2-fail") &&
               line.includes("a1") &&
-              line.includes(`"textLength":${secretText.length}`),
+              line.includes(`"textLength":${secretText.length}`) &&
+              line.includes('"errorType":"Error"') &&
+              line.includes('"httpStatus":400') &&
+              line.includes('"apiCode":230001'),
           ),
         ).toBe(true);
         expect(
           errLines.some(
-            (line) => line.includes("urgent-stop") || line.includes("ghp_1234567890secretPAT"),
+            (line) =>
+              line.includes("urgent-stop") ||
+              line.includes("ghp_1234567890secretPAT") ||
+              line.includes("HTTP 400 echo") ||
+              line.includes("invalid text"),
           ),
         ).toBe(false);
         await vi.waitFor(() =>
@@ -3413,6 +3436,28 @@ describe("session executor acceptance T01-T30 & V4", () => {
         await sFail.session.handleText(incoming("new-interrupt", "m-int-ok"));
         await sFail.session.idle();
         expect(sFail.sends.some((x) => x.text === "new-interrupt" && x.behavior === "interrupt")).toBe(true);
+
+        await sFail.session.handleText(incoming("/behavior queue", "b-fail-q"));
+        await sFail.session.handleText(incoming(queuedSecret, "q-leak"));
+        await sFail.session.handleText(incoming("/queue", "cmd-q-leak"));
+        await sFail.session.idle();
+        const allErrLines = errSpy.mock.calls.map((args) => args.map(String).join(" "));
+        expect(
+          allErrLines.some(
+            (line) =>
+              line.includes("sendText") &&
+              line.includes('"httpStatus":400') &&
+              line.includes('"apiCode":230002'),
+          ),
+        ).toBe(true);
+        expect(
+          allErrLines.some(
+            (line) =>
+              line.includes("queued-line1") ||
+              line.includes("ghp_queueSecretToken999") ||
+              line.includes("bad queue text"),
+          ),
+        ).toBe(false);
 
         await sFail.session.close();
       } finally {

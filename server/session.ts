@@ -51,7 +51,7 @@ import {
   WRITE_INTERVAL_MS,
   writeIntervalElapsed,
 } from "./live-replies.js";
-import { logError, logInfo } from "./log.js";
+import { logError, logErrorMeta, logInfo } from "./log.js";
 import { readFinalText, type FinalText, type TimelineReader } from "./notifications.js";
 import { toPendingPermission } from "./paseo.js";
 import {
@@ -130,6 +130,15 @@ function short(id: string): string {
 
 function logErr(scope: string, err: unknown, sensitive: readonly string[] = []): void {
   logError("session.failed", err, { scope }, sensitive);
+}
+
+function logErrMeta(
+  scope: string,
+  err: unknown,
+  fields: Record<string, string | number | boolean | undefined> = {},
+  sensitive: readonly string[] = [],
+): void {
+  logErrorMeta("session.failed", err, { scope, ...fields }, sensitive);
 }
 
 function toast(type: ToastType, content: string): CardResponse {
@@ -319,7 +328,7 @@ type EffectLabel =
   | { kind: "shellTail"; chatId: string; job: ShellJob; logNotified?: boolean }
   | { kind: "navCardSend"; chatId: string; generation: number }
   | { kind: "sendText"; chatId: string }
-  | { kind: "startupDirectNotice"; agentId: string; messageId: string; chatId: string; text: string }
+  | { kind: "startupDirectNotice"; agentId: string; messageId: string; chatId: string; text: string; noticeText: string }
   | { kind: "cardUpdate"; messageId: string };
 
 interface OpRecord {
@@ -581,7 +590,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         try {
           await feishu.sendText(chatId, text);
         } catch (err) {
-          logErr(`sendText to ${short(chatId)}`, err, sensitive);
+          logErrMeta(`sendText to ${short(chatId)}`, err, { textLength: text.length }, [text, ...sensitive]);
         }
       },
     });
@@ -800,7 +809,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           );
           return { messageId, usedNoticeFallback: !permission.mappable };
         } catch (err) {
-          logErr("permission card send", err);
+          logErrMeta("permission card send", err);
           if (!permission.mappable) throw err;
           const fallbackId = await withTimeout(
             feishu.sendCard(bound.chatId, noticeCard),
@@ -1625,7 +1634,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           await feishu.sendCard(job.chatId, cards.shellResult({ job, output }));
           return { cardOk: true, delivered: true };
         } catch (err) {
-          logErr("shell result card", err);
+          logErrMeta("shell result card", err, { jobId: job.id }, [job.command]);
           const textOk = await feishu
             .sendText(
               job.chatId,
@@ -1822,7 +1831,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
               try {
                 await feishu.sendCard(msg.chatId, cards.shellResult({ job, output }));
               } catch (err) {
-                logErr("shell result card", err);
+                logErrMeta("shell result card", err, { jobId: job.id }, [job.command]);
                 await feishu
                   .sendText(
                     msg.chatId,
@@ -2976,16 +2985,15 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
       case "startupDirectNotice": {
         if (!outcome.ok) {
-          logError(
-            "session.failed",
+          logErrMeta(
+            `startupDirectNotice to ${short(label.chatId)}`,
             outcome.error,
             {
-              scope: `startupDirectNotice to ${short(label.chatId)}`,
               agentId: short(label.agentId),
               messageId: label.messageId,
               textLength: label.text.length,
             },
-            [label.text],
+            [label.text, label.noticeText],
           );
         }
         if (state.closed || ctx.isClosed()) return;
@@ -3010,7 +3018,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         if (outcome.ok && typeof outcome.value === "string") {
           rememberNavigation(outcome.value, label.chatId, label.generation);
         } else if (!outcome.ok) {
-          logErr("navCardSend", outcome.error);
+          logErrMeta("navCardSend", outcome.error);
         }
         opRec?.done?.();
         return;
@@ -3183,7 +3191,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             };
             rememberNavigation(outcome.value, label.chatId, label.generation);
           } else if (!outcome.ok) {
-            logErr("history card send", outcome.error);
+            logErrMeta("history card send", outcome.error);
             emitSendText(
               ctx,
               label.chatId,
@@ -3346,7 +3354,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             }
           }
         } else if (!outcome.ok) {
-          logErr(`picker card ${label.purpose}`, outcome.error);
+          logErrMeta(`picker card ${label.purpose}`, outcome.error);
           if (stillLatest) {
             if (label.purpose === "selected") {
               emitSendText(ctx, label.chatId, "已切换到新会话，但卡片更新失败，下次打开选择卡即可看到最新状态。");
@@ -4160,7 +4168,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         if (rec.card.sendOpId === opId) rec.card.sendOpId = null;
 
         if (!outcome.ok) {
-          logErr("permission notice fallback send", outcome.error);
+          logErrMeta("permission notice fallback send", outcome.error);
           rec.card.status = "fallback_text";
           revokeRequestTokens(rec, "卡片已过期");
           if (
@@ -4303,7 +4311,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
         // 类别 ③：PATCH 超时 -> 卡面未知，同时保留未点击旧 token 与新 token，使双方皆可重试
         if (outcome.error instanceof CardTimeoutError) {
-          logErr(`updateCard timeout ${short(label.messageId)}`, outcome.error);
+          logErrMeta(`updateCard timeout ${short(label.messageId)}`, outcome.error);
           rec.card.status = "active";
           if (rec.card.pendingRotate) {
             const pr = rec.card.pendingRotate;
@@ -4314,7 +4322,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
 
         // 类别 ②：明确 HTTP 拒收 -> 收回未送达新 token，保留旧按钮 token 并提示用户可点其余按钮或回 Paseo
-        logErr(`updateCard ${short(label.messageId)}`, outcome.error);
+        logErrMeta(`updateCard ${short(label.messageId)}`, outcome.error);
         for (const token of label.newTokens) {
           state.activeTokens.delete(token);
           rec.card.tokens.delete(token);
@@ -4551,7 +4559,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
       case "shellConfirmCard": {
         if (!outcome.ok) {
-          logErr("shell confirm card", outcome.error);
+          logErrMeta("shell confirm card", outcome.error, { pendingId: label.pendingId });
           emitSendText(ctx, label.chatId, "确认卡发送失败，命令未执行。", [], opRec?.done);
           return;
         }
@@ -4837,6 +4845,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
                   messageId: notice.messageId,
                   chatId: notice.chatId,
                   text: notice.text,
+                  noticeText,
                 },
                 run: () => feishu.sendText(notice.chatId, noticeText),
               });
