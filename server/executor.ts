@@ -29,6 +29,8 @@ export interface StepContext<L> {
   save(): Promise<boolean>;
   /** 登记副作用效果；步骤结束后才派发，绝不阻塞当前步骤。 */
   effect(effect: EffectDescriptor<L>): void;
+  /** 关闭信号已发出（await save 醒来后据此放弃副作用与定时器）。 */
+  isClosed(): boolean;
 }
 
 export interface ExecutorDeps<E, L> {
@@ -38,12 +40,14 @@ export interface ExecutorDeps<E, L> {
 }
 
 export interface Executor<E, L> {
-  /** 投递事件（同步入队即返回）。关闭后丢弃并记日志。 */
+  /** 投递事件（同步入队即返回）。关闭中/关闭后丢弃并记日志。 */
   post(event: E): void;
+  /** 是否已发起关闭。 */
+  isClosing(): boolean;
   /** 当队列排空、无步骤运行且无在途效果时兑现（已关闭时亦会兑现）。 */
   idle(): Promise<void>;
-  /** 停止接收新事件、清空未运行队列并记日志，等待当前步骤结束。 */
-  close(): Promise<void>;
+  /** 停止接收新事件、清空未运行队列并记日志，可选执行一次收尾事件后停机。 */
+  close(finalEvent?: E): Promise<void>;
 }
 
 export function createExecutor<E extends { type: string }, L>(
@@ -54,13 +58,14 @@ export function createExecutor<E extends { type: string }, L>(
   const closeWaiters = new Set<() => void>();
   let running = false;
   let stepping = false;
+  let closing = false;
   let stopped = false;
   let parked: (() => void) | null = null;
   let inFlightEffects = 0;
   let counter = 0;
 
   const isIdle = (): boolean =>
-    stopped ? !stepping : !stepping && queue.length === 0 && inFlightEffects === 0;
+    stopped ? true : !closing && !stepping && queue.length === 0 && inFlightEffects === 0;
 
   function notifyIdle(): void {
     for (const w of idleWaiters) w();
@@ -68,7 +73,7 @@ export function createExecutor<E extends { type: string }, L>(
   }
 
   function enqueue(event: E | EffectDone<L>): void {
-    if (stopped) {
+    if (closing || stopped) {
       deps.log("executor.dropped", new Error("event after close"), { type: event.type });
       return;
     }
@@ -88,7 +93,10 @@ export function createExecutor<E extends { type: string }, L>(
       for (;;) {
         const event = queue.shift();
         if (event === undefined) {
-          if (stopped) return;
+          if (closing) {
+            stopped = true;
+            return;
+          }
           if (isIdle()) notifyIdle();
           await new Promise<void>((resolve) => {
             parked = resolve;
@@ -101,9 +109,13 @@ export function createExecutor<E extends { type: string }, L>(
         } finally {
           stepping = false;
         }
-        if (stopped) return;
+        if (closing && queue.length === 0) {
+          stopped = true;
+          return;
+        }
       }
     } finally {
+      if (closing) stopped = true;
       running = false;
       stepping = false;
       parked = null;
@@ -127,12 +139,22 @@ export function createExecutor<E extends { type: string }, L>(
         }
       },
       effect: (e) => effects.push(e),
+      isClosed: () => closing || stopped,
     };
     try {
       await deps.step(event, ctx);
     } catch (err) {
-      // 单步异常隔离：记录日志并照常派发本步已登记效果，避免占位槽永久泄漏。
+      // 单步异常隔离：记录日志，仅在未进入关闭时照常派发已登记效果，避免占位槽永久泄漏。
       deps.log("executor.step.failed", err, { type: event.type });
+    }
+    if (closing || stopped) {
+      if (effects.length > 0) {
+        deps.log("executor.effects.dropped", new Error("effects after close"), {
+          type: event.type,
+          count: effects.length,
+        });
+      }
+      return;
     }
     for (const e of effects) dispatch(e);
   }
@@ -147,7 +169,7 @@ export function createExecutor<E extends { type: string }, L>(
         outcome = { ok: false, error };
       }
       inFlightEffects -= 1;
-      if (stopped) {
+      if (closing || stopped) {
         if (isIdle()) notifyIdle();
         return;
       }
@@ -160,6 +182,10 @@ export function createExecutor<E extends { type: string }, L>(
       enqueue(event);
     },
 
+    isClosing(): boolean {
+      return closing || stopped;
+    },
+
     idle(): Promise<void> {
       if (isIdle()) return Promise.resolve();
       return new Promise<void>((resolve) => {
@@ -167,20 +193,33 @@ export function createExecutor<E extends { type: string }, L>(
       });
     },
 
-    async close(): Promise<void> {
-      stopped = true;
+    async close(finalEvent?: E): Promise<void> {
+      if (closing) {
+        if (stopped && !running) return;
+        await new Promise<void>((resolve) => {
+          closeWaiters.add(resolve);
+        });
+        return;
+      }
+      closing = true;
       if (queue.length > 0) {
         deps.log("executor.close.dropped", new Error("pending events dropped"), { count: queue.length });
       }
       queue.length = 0;
-      if (parked !== null) {
+      if (finalEvent !== undefined) {
+        queue.push(finalEvent);
+      }
+      if (!running) {
+        if (finalEvent === undefined) {
+          stopped = true;
+          notifyIdle();
+          return;
+        }
+        void loop();
+      } else if (parked !== null) {
         const wake = parked;
         parked = null;
         wake();
-      }
-      if (!running) {
-        notifyIdle();
-        return;
       }
       await new Promise<void>((resolve) => {
         closeWaiters.add(resolve);

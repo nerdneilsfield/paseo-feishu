@@ -165,6 +165,7 @@ function withTimeout<T>(
 
 type SessionEvent =
   | { type: "startup" }
+  | { type: "close" }
   | { type: "text"; msg: IncomingText; done: () => void }
   | { type: "cardAction"; evt: IncomingCardAction; respond: (r: CardResponse) => void }
   | { type: "paseoConnection"; connected: boolean }
@@ -440,6 +441,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   function armFollowUpWait(ops: TargetOps, requestId: string): void {
+    if (state.closed || executor.isClosing()) return;
     clearFollowUpWait(ops);
     const opId = `fuw-${state.eventSeq}-${ops.agentId}`;
     ops.followUpWait = {
@@ -457,6 +459,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   function scheduleAdvanceBackoff(ops: TargetOps, delayMs: number): void {
+    if (state.closed || executor.isClosing()) return;
     const due = now() + delayMs;
     if (due > ops.advanceAfter) ops.advanceAfter = due;
     const prev = advanceTimers.get(ops.agentId);
@@ -479,7 +482,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   function ensureShellPoller(): void {
-    if (state.closed || shellPollTimer !== null) return;
+    if (state.closed || executor.isClosing() || shellPollTimer !== null) return;
     if (!state.persisted.shellJobs.some((j) => j.endedAt === null)) return;
     shellPollTimer = setInterval(() => {
       executor.post({ type: "shellPollDue" });
@@ -548,6 +551,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     sensitive: readonly string[] = [text],
     done?: () => void,
   ): void {
+    if (ctx.isClosed() || state.closed) return;
     if (!chatId) {
       done?.();
       return;
@@ -572,6 +576,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     messageId: string,
     card: FeishuCard,
   ): void {
+    if (ctx.isClosed() || state.closed) return;
     const opId = ctx.nextOpId();
     ctx.effect({
       opId,
@@ -744,6 +749,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     // 再复核仍在 open & 同代次（save 期间外部 resolved / archived / switch 已可能改变 lifecycle）
     if (
       state.closed ||
+      ctx.isClosed() ||
       rec.lifecycle !== "open" ||
       state.persisted.decidedPermissions[permission.requestId] ||
       ops.archived ||
@@ -878,6 +884,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       trimPersistedInMemory(state.persisted);
       const saved = await ctx.save();
       if (!saved) state.saveRetryPending = true;
+      if (ctx.isClosed()) {
+        maybeCleanupRequest(state, rec);
+        return;
+      }
     }
 
     const title = opts?.externalAgentTitle || rec.agentTitle;
@@ -970,7 +980,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     chatId: string,
     turn: TurnCard,
   ): void {
-    if (turn.writingOpId !== null || state.closed) return;
+    if (turn.writingOpId !== null || state.closed || ctx.isClosed()) return;
 
     if (turn.finalizePending) {
       const fin = turn.finalizePending;
@@ -1094,7 +1104,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   function startObservation(ctx: StepContext<EffectLabel>, bound: BoundView): void {
-    if (state.closed || !state.connected || !paseo.isReady()) return;
+    if (state.closed || ctx.isClosed() || !state.connected || !paseo.isReady()) return;
     const ops = getOrCreateOps(state, bound.agentId);
     if (ops.archived || bound.view === "archived") return;
 
@@ -1132,7 +1142,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   function scheduleRead(ctx: StepContext<EffectLabel>, bound: BoundView): void {
-    if (state.closed || !state.connected || state.bound !== bound) return;
+    if (state.closed || ctx.isClosed() || !state.connected || state.bound !== bound) return;
     const ops = getOrCreateOps(state, bound.agentId);
     if (ops.archived || !bound.established || !bound.dirty || bound.view === "faulted" || bound.view === "archived") {
       return;
@@ -1185,6 +1195,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   function tryAdvance(ctx: StepContext<EffectLabel>): void {
+    if (state.closed || ctx.isClosed()) return;
     if (!canAdvanceQueue(state, now())) {
       // 若仅受 advanceAfter 退避阻塞且尚未挂定时器（例如测试时钟调整或切回唤醒），确保定时唤醒。
       const bound = state.bound;
@@ -1266,6 +1277,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         state.saveRetryPending = true;
         queueClearSaveFailed = true;
       }
+      if (ctx.isClosed()) return;
     }
 
     if (alreadyArchived && dropped.length === 0) return;
@@ -1493,7 +1505,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           pagedPort,
           scopeSnapshot,
           prevPos,
-          () => !state.closed && state.switching === null && state.bound?.generation === gen && state.bound.agentId === agentId,
+          () =>
+            !state.closed &&
+            !executor.isClosing() &&
+            state.switching === null &&
+            state.bound?.generation === gen &&
+            state.bound.agentId === agentId,
         );
         if (!candidate) return { kind: "discard" as const };
         return { kind: "ok" as const, agent, candidate };
@@ -1518,7 +1535,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   function dispatchShellPoll(ctx: StepContext<EffectLabel>): void {
-    if (state.shellPolling || state.closed) return;
+    if (state.shellPolling || state.closed || ctx.isClosed()) return;
     const unfinished = state.persisted.shellJobs.filter((j) => j.endedAt === null);
     if (unfinished.length === 0) {
       stopShellPoller();
@@ -1584,6 +1601,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
       trimPersistedInMemory(state.persisted);
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
 
       if (first === "/help") {
         if (args.length) {
@@ -1615,6 +1633,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       trimPersistedInMemory(state.persisted);
       if (args.length === 0) {
         if (!(await ctx.save())) state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
         const lines = (Object.keys(BEHAVIOR_LABEL) as SendBehavior[])
           .map((k) => `${k === state.persisted.sendBehavior ? "**→**" : "　"} \`${k}\` ${BEHAVIOR_LABEL[k]}`)
           .join("\n");
@@ -1630,6 +1649,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       const value = args[0];
       if (value !== "queue" && value !== "steer" && value !== "interrupt") {
         if (!(await ctx.save())) state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
         emitSendText(ctx, msg.chatId, "用法：/behavior queue|steer|interrupt", [], done);
         return;
       }
@@ -1637,9 +1657,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.sendBehavior = value;
       if (!(await ctx.save())) {
         state.persisted.sendBehavior = prevBehavior;
+        if (ctx.isClosed()) return;
         emitSendText(ctx, msg.chatId, "状态写盘失败，忙时处理方式未切换，请稍后重试。", [], done);
         return;
       }
+      if (ctx.isClosed()) return;
       emitSendText(ctx, msg.chatId, `已切换为：${BEHAVIOR_LABEL[value]}`, [], done);
       return;
     }
@@ -1650,6 +1672,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       const agentId = state.bound?.agentId ?? state.persisted.binding?.agentId;
       if (!agentId) {
         if (!(await ctx.save())) state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
         emitSendText(ctx, msg.chatId, "当前未绑定会话，没有队列。", [], done);
         return;
       }
@@ -1659,13 +1682,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         delete state.persisted.queue[agentId];
         if (!(await ctx.save())) {
           if (prevQueue) state.persisted.queue[agentId] = prevQueue;
+          if (ctx.isClosed()) return;
           emitSendText(ctx, msg.chatId, "状态写盘失败，排队消息未清空。", [], done);
           return;
         }
+        if (ctx.isClosed()) return;
         emitSendText(ctx, msg.chatId, `已清空 ${removed} 条排队消息。`, [], done);
         return;
       }
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
       if (args.length > 0) {
         emitSendText(ctx, msg.chatId, "用法：/queue 或 /queue clear", [], done);
         return;
@@ -1698,6 +1724,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
       trimPersistedInMemory(state.persisted);
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
 
       const rest = cmd.slice(first.length).trim();
       if (rest === "") {
@@ -1794,6 +1821,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
       trimPersistedInMemory(state.persisted);
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
 
       if (action === "picker") {
         if (state.switching) {
@@ -1874,7 +1902,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     msg: IncomingText,
     done: () => void,
   ): Promise<void> {
-    if (state.closed) {
+    if (state.closed || ctx.isClosed()) {
       logInfo("session.message.ignored", { messageId: msg.messageId, reason: "closed" });
       done();
       return;
@@ -1913,6 +1941,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
       trimPersistedInMemory(state.persisted);
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
       emitSendText(ctx, msg.chatId, "切换中：此消息未发送，请切换后重发。", [], done);
       return;
     }
@@ -1924,6 +1953,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
       trimPersistedInMemory(state.persisted);
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
       const cardEpoch = ++state.sessionCardEpoch;
       const pickerRev = (state.persisted.binding?.pickerRevision ?? 0) + 1;
       dispatchPickerBuild(
@@ -1946,6 +1976,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
       trimPersistedInMemory(state.persisted);
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
       emitSendText(ctx, msg.chatId, "Paseo 未连接，消息未发送", [], done);
       return;
     }
@@ -1957,6 +1988,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
       trimPersistedInMemory(state.persisted);
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
       emitSendText(ctx, msg.chatId, "当前会话不可用（已归档），消息未发送，请重新选择会话。", [], done);
       return;
     }
@@ -1971,6 +2003,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
         trimPersistedInMemory(state.persisted);
         if (!(await ctx.save())) state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
         emitSendText(ctx, msg.chatId, "上一条消息仍在发送中，本条未发送，请稍候。", [], done);
         return;
       }
@@ -1978,6 +2011,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
         trimPersistedInMemory(state.persisted);
         if (!(await ctx.save())) state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
         startObservation(ctx, bound);
         emitSendText(ctx, msg.chatId, "动态回复观察中断，正在重新同步，本条未发送，请稍后重试。", [], done);
         return;
@@ -1986,6 +2020,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
         trimPersistedInMemory(state.persisted);
         if (!(await ctx.save())) state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
         emitSendText(ctx, msg.chatId, "动态回复观察尚未就绪，消息未发送，请稍后重试。", [], done);
         return;
       }
@@ -1994,6 +2029,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
         trimPersistedInMemory(state.persisted);
         if (!(await ctx.save())) state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
         emitSendText(ctx, msg.chatId, "当前有待处理请求，为避免误清除请求未以 steer 发送；请先处理请求或使用 /behavior interrupt。", [], done);
         return;
       }
@@ -2020,6 +2056,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.deliveries[msg.messageId] = { state: "claimed", at: now() };
       trimPersistedInMemory(state.persisted);
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) {
+        if (ops.inFlightSend?.opId === opId) ops.inFlightSend = null;
+        if (bound.sent?.opId === opId) bound.sent = null;
+        releaseSlot(state, bound.agentId, "writeSlot", opId);
+        return;
+      }
 
       opRecords.set(opId, { done });
       ctx.effect({
@@ -2058,6 +2100,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
         trimPersistedInMemory(state.persisted);
         if (!(await ctx.save())) state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
         emitSendText(
           ctx,
           msg.chatId,
@@ -2086,9 +2129,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         if (queue.length === 0) delete state.persisted.queue[bound.agentId];
         state.persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
         state.saveRetryPending = true;
+        if (ctx.isClosed()) return;
         emitSendText(ctx, msg.chatId, "状态写盘失败，消息未入队，请稍后重试。", [msg.text], done);
         return;
       }
+      if (ctx.isClosed()) return;
 
       logInfo("session.forward.queued", {
         messageId: msg.messageId,
@@ -2123,6 +2168,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     state.persisted.deliveries[msg.messageId] = { state: "claimed", at: now() };
     trimPersistedInMemory(state.persisted);
     if (!(await ctx.save())) state.saveRetryPending = true;
+    if (ctx.isClosed()) {
+      if (ops.inFlightSend?.opId === opId) ops.inFlightSend = null;
+      if (bound.sent?.opId === opId) bound.sent = null;
+      releaseSlot(state, bound.agentId, "writeSlot", opId);
+      return;
+    }
 
     opRecords.set(opId, { done });
     ctx.effect({
@@ -2151,7 +2202,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     evt: IncomingCardAction,
     respond: (r: CardResponse) => void,
   ): Promise<void> {
-    if (state.closed) {
+    if (state.closed || ctx.isClosed()) {
       respond(toast("error", "服务已关闭"));
       return;
     }
@@ -2383,9 +2434,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         const saved = await ctx.save();
         if (!saved) {
           state.persisted.shellPending = pendingShell;
+          if (ctx.isClosed()) return;
           respond(toast("error", "状态写盘失败，请稍后重试"));
           return;
         }
+        if (ctx.isClosed()) return;
         if (action.action === "shell_cancel") {
           emitSendText(ctx, pendingShell.chatId, "已取消，未执行。");
           respond(toast("success", "已取消"));
@@ -2604,6 +2657,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     state.persisted.notified.push({ key, at: now() });
     trimPersistedInMemory(state.persisted);
     if (!(await ctx.save())) state.saveRetryPending = true;
+    if (ctx.isClosed()) return;
 
     const matchesActiveTurn =
       bound.turn !== null &&
@@ -2723,6 +2777,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.persisted.decidedPermissions[requestId] = { decision: "resolved_elsewhere", at: now() };
       trimPersistedInMemory(state.persisted);
       if (!(await ctx.save())) state.saveRetryPending = true;
+      if (ctx.isClosed()) return;
       if (shouldArmFollowUpWait(state, agentId, null, resolution?.behavior)) {
         armFollowUpWait(ops, requestId);
       }
@@ -2736,6 +2791,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       await settleRequest(ctx, rec, "resolved_elsewhere", "resolved_elsewhere", undefined, {
         externalAgentTitle: agentTitle,
       });
+      if (ctx.isClosed()) return;
       if (shouldArmFollowUpWait(state, agentId, rec.permission.kind, resolution?.behavior)) {
         armFollowUpWait(ops, requestId);
       }
@@ -2749,6 +2805,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       await settleRequest(ctx, rec, "resolved_elsewhere", "resolved_elsewhere", undefined, {
         externalAgentTitle: agentTitle,
       });
+      if (ctx.isClosed()) return;
       if (shouldArmFollowUpWait(state, agentId, rec.permission.kind, resolution?.behavior)) {
         armFollowUpWait(ops, requestId);
       }
@@ -3107,11 +3164,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
               pickerWorkspaceId: null,
             };
             if (!(await ctx.save())) state.saveRetryPending = true;
+            if (ctx.isClosed()) return;
           } else if (label.purpose === "sessionPicker") {
             const b = state.persisted.binding;
             if (b && b.pickerMessageId === label.messageId && label.workspaceId !== undefined) {
               state.persisted.binding = { ...b, pickerWorkspaceId: label.workspaceId };
               if (!(await ctx.save())) state.saveRetryPending = true;
+              if (ctx.isClosed()) return;
             }
           }
         } else if (!outcome.ok) {
@@ -3127,7 +3186,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
         opRec?.done?.();
 
-        if (pendingPickerWrite !== null && pendingPickerCard !== null && !state.closed) {
+        if (pendingPickerWrite !== null && pendingPickerCard !== null && !state.closed && !ctx.isClosed()) {
           const nextLabel = pendingPickerWrite as Extract<EffectLabel, { kind: "pickerCardWrite" }>;
           const nextCard = pendingPickerCard;
           const nextDone = pendingPickerDone;
@@ -3182,10 +3241,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         if (!saved) {
           // 关键确认写盘失败（T15）：回滚 binding，保留原 BoundView，绝不谎报切换成功。
           state.persisted.binding = prevBinding;
+          if (ctx.isClosed()) return;
           emitSendText(ctx, label.chatId, "状态写盘失败，会话未切换，保留原绑定。");
           stepTail(ctx);
           return;
         }
+        if (ctx.isClosed()) return;
 
         unsubscribeBound();
         if (state.bound?.turn && !state.bound.turn.sealed) {
@@ -3243,6 +3304,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             if (dropped.length > 0) {
               delete state.persisted.queue[label.agentId];
               if (!(await ctx.save())) state.saveRetryPending = true;
+              if (ctx.isClosed()) return;
             }
             const targetChat = state.bound?.agentId === label.agentId ? state.bound.chatId : (state.persisted.binding?.chatId ?? "");
             if (targetChat) {
@@ -3310,11 +3372,17 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           const restored = state.persisted.queue[label.agentId] ?? (state.persisted.queue[label.agentId] = []);
           restored.unshift(stripUnsent(item));
           releaseSlot(state, label.agentId, "writeSlot", opId);
+          if (ctx.isClosed()) return;
           scheduleAdvanceBackoff(ops, advanceSaveBackoffMs);
           if (!ops.backoffNotified) {
             ops.backoffNotified = true;
             emitSendText(ctx, bound.chatId, "状态写盘失败，排队消息暂未发送，将在稍后重试。");
           }
+          return;
+        }
+        if (ctx.isClosed()) {
+          // 停机阶段保留刚落盘的 unsent: true 记录，重启时由 startup 原样放回队首。
+          releaseSlot(state, label.agentId, "writeSlot", opId);
           return;
         }
 
@@ -3340,11 +3408,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           restored.unshift(stripUnsent(item));
           state.saveRetryPending = true;
           releaseSlot(state, label.agentId, "writeSlot", opId);
+          if (ctx.isClosed()) return;
           scheduleAdvanceBackoff(ops, advanceSaveBackoffMs);
           if (!ops.backoffNotified) {
             ops.backoffNotified = true;
             emitSendText(ctx, bound.chatId, "状态写盘失败，排队消息暂未发送，将在稍后重试。");
           }
+          return;
+        }
+        if (ctx.isClosed()) {
+          releaseSlot(state, label.agentId, "writeSlot", opId);
           return;
         }
 
@@ -3390,8 +3463,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           const saved = await ctx.save();
           if (!saved) {
             state.saveRetryPending = true;
+            if (ctx.isClosed()) return;
             emitSendText(ctx, notifyChat, "状态写盘失败，请检查磁盘（排队消息已由 Paseo 受理）。");
           }
+          if (ctx.isClosed()) return;
           logInfo("session.queue.flushed", {
             agentId: short(label.agentId),
             remaining: state.persisted.queue[label.agentId]?.length ?? 0,
@@ -3413,6 +3488,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             // 退回队首写盘失败时置 saveRetryPending 等待后续常规写盘/重连覆盖，内存队列保留 q[0]。
             state.saveRetryPending = true;
           }
+          if (ctx.isClosed()) return;
           if (!ops.archived && state.connected) {
             scheduleAdvanceBackoff(ops, advancePrecheckBackoffMs);
           }
@@ -3431,6 +3507,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           delete state.persisted.inFlight[label.agentId];
           const saved = await ctx.save();
           if (!saved) state.saveRetryPending = true;
+          if (ctx.isClosed()) return;
           if (notifyChat) {
             emitSendText(
               ctx,
@@ -3445,6 +3522,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           delete state.persisted.inFlight[label.agentId];
           const saved = await ctx.save();
           if (!saved) state.saveRetryPending = true;
+          if (ctx.isClosed()) return;
           if (notifyChat) {
             emitSendText(
               ctx,
@@ -3511,6 +3589,15 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           state.persisted.deliveries[label.messageId] = { state: "accepted", at: now() };
           trimPersistedInMemory(state.persisted);
           const saved = await ctx.save();
+          if (ctx.isClosed()) {
+            if (!saved) {
+              q.shift();
+              if (q.length === 0) delete state.persisted.queue[label.agentId];
+              state.persisted.deliveries[label.messageId] = { state: "rejected", at: now() };
+              state.saveRetryPending = true;
+            }
+            return;
+          }
           if (saved) {
             scheduleAdvanceBackoff(ops, advanceBusyBackoffMs);
             emitSendText(ctx, currentNotifyChat, "已排入队首（第 1 条），本轮结束后发送。发 /queue 可查看。", [label.text], opRec?.done);
@@ -3519,6 +3606,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             if (q.length === 0) delete state.persisted.queue[label.agentId];
             state.persisted.deliveries[label.messageId] = { state: "rejected", at: now() };
             if (!(await ctx.save())) state.saveRetryPending = true;
+            if (ctx.isClosed()) return;
             emitSendText(ctx, currentNotifyChat, "状态写盘失败，消息未入队，请稍后重试。", [label.text], opRec?.done);
           }
         } else {
@@ -3535,6 +3623,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             outcome: sendResult.ok ? "accepted" : sendResult.reason === "not_connected" ? "rejected" : sendResult.reason,
           });
           if (!(await ctx.save())) state.saveRetryPending = true;
+          if (ctx.isClosed()) return;
 
           const sameView =
             state.bound?.agentId === label.agentId && state.bound.generation === label.generation;
@@ -3682,6 +3771,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             toPendingPermission(bound.agentId, p),
             { backfill: true },
           );
+          if (ctx.isClosed()) return;
         }
 
         // 对照快照对账：若 createdSeq <= snapshot.startedSeq 的开放请求已从快照消失，收敛为 resolved_elsewhere
@@ -3695,6 +3785,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             await settleRequest(ctx, rec, "resolved_elsewhere", "resolved_elsewhere", undefined, {
               externalAgentTitle: page.agent?.title ?? bound.title,
             });
+            if (ctx.isClosed()) return;
             if (shouldArmFollowUpWait(state, bound.agentId, rec.permission.kind, undefined)) {
               armFollowUpWait(ops, rec.requestId);
             }
@@ -3726,6 +3817,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             state.persisted.notified.push({ key: notifyKey, at: now() });
             trimPersistedInMemory(state.persisted);
             if (!(await ctx.save())) state.saveRetryPending = true;
+            if (ctx.isClosed()) return;
             const proj = projectTurnView({
               page,
               turnId: t.id,
@@ -4044,6 +4136,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           await settleRequest(ctx, rec, label.outcome, label.outcome, label.detail, {
             fallbackMessageId: label.fallbackMessageId,
           });
+          if (ctx.isClosed()) return;
           if (shouldArmFollowUpWait(state, rec.agentId, rec.permission.kind, label.response.behavior)) {
             armFollowUpWait(ops, rec.requestId);
           }
@@ -4056,6 +4149,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             externalAgentTitle: rec.agentTitle,
             fallbackMessageId: label.fallbackMessageId,
           });
+          if (ctx.isClosed()) return;
           emitSendText(ctx, label.chatId, "该请求已处理。");
           if (
             shouldArmFollowUpWait(
@@ -4087,6 +4181,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
               fallbackMessageId: label.fallbackMessageId,
             },
           );
+          if (ctx.isClosed()) return;
           if (shouldArmFollowUpWait(state, rec.agentId, rec.permission.kind, observedBehavior)) {
             armFollowUpWait(ops, rec.requestId);
           }
@@ -4140,6 +4235,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             backfill: false,
             forceNew: true,
           });
+          if (ctx.isClosed()) return;
         } else {
           rotateRequestCard(ctx, rec);
         }
@@ -4179,9 +4275,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           const saved = await ctx.save();
           if (!saved) {
             state.persisted.shellPending = prevPending;
+            if (ctx.isClosed()) return;
             emitSendText(ctx, label.chatId, "状态写盘失败，危险命令未暂存，未执行。", [], opRec?.done);
             return;
           }
+          if (ctx.isClosed()) return;
           const confirmCard = cards.shellConfirm({
             pending,
             connected: state.connected && paseo.isReady(),
@@ -4225,6 +4323,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
         const job = outcome.value as ShellJob;
         await trimAndSaveShellJob(ctx, job);
+        if (ctx.isClosed()) return;
         logInfo("shell.started", { id: job.id, cwd: job.cwd, pid: job.pid });
         emitSendText(
           ctx,
@@ -4252,6 +4351,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         if (idx >= 0) state.persisted.shellJobs[idx] = settled;
         if (alreadyEnded) {
           if (!(await ctx.save())) state.saveRetryPending = true;
+          if (ctx.isClosed()) return;
           emitSendText(ctx, label.chatId, `#${label.job.id} 已经结束了。`, [], opRec?.done);
           return;
         }
@@ -4280,6 +4380,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           }
           if (changed) {
             if (!(await ctx.save())) state.saveRetryPending = true;
+            if (ctx.isClosed()) return;
           }
         }
         if (!state.persisted.shellJobs.some((j) => j.endedAt === null)) {
@@ -4297,6 +4398,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   // ───────── 主执行器 ─────────
 
+  let unsubConnection: (() => void) | null = null;
+
   const executor = createExecutor<SessionEvent, EffectLabel>({
     save: () => storeDep.save(state.persisted),
     log: (scope, err, detail) => {
@@ -4312,7 +4415,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
       switch (event.type) {
         case "startup": {
-          if (state.startupDone || state.closed) return;
+          if (state.startupDone || state.closed || ctx.isClosed()) return;
           const possibleSentTexts: string[] = [];
           if (state.startupLeftovers.length > 0) {
             const notifyChat = state.persisted.binding?.chatId ?? "";
@@ -4334,6 +4437,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
               }
             }
             if (!(await ctx.save())) state.saveRetryPending = true;
+            if (ctx.isClosed()) return;
             for (const text of possibleSentTexts) {
               emitSendText(
                 ctx,
@@ -4359,7 +4463,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
 
         case "paseoConnection": {
-          if (state.closed) return;
+          if (state.closed || ctx.isClosed()) return;
           state.connected = event.connected;
           if (!event.connected) {
             if (state.bound && !state.ops.get(state.bound.agentId)?.archived && state.bound.view !== "archived") {
@@ -4373,6 +4477,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           }
           if (state.saveRetryPending) {
             if (await ctx.save()) state.saveRetryPending = false;
+            if (ctx.isClosed()) return;
           }
           if (state.bound) {
             const boundOps = state.ops.get(state.bound.agentId);
@@ -4597,20 +4702,53 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           stepTail(ctx);
           return;
         }
+
+        case "close": {
+          if (state.closed) return;
+          state.closed = true;
+          clearAllTimers();
+          unsubConnection?.();
+          unsubConnection = null;
+          unsubscribeBound();
+          state.activeTokens.clear();
+          state.retiredTokens.clear();
+          state.navigationCards.clear();
+          state.backfilledRequests.clear();
+          pendingHistory.length = 0;
+
+          // 消费全部未调用的卡片回调与文字完成器（T22）
+          for (const respond of [...pendingCardResponds]) {
+            respond(toast("error", "服务已关闭"));
+          }
+          pendingCardResponds.clear();
+          for (const done of [...pendingTextDones]) {
+            done();
+          }
+          pendingTextDones.clear();
+          pendingPickerDone?.();
+          pendingPickerDone = undefined;
+
+          for (const rec of opRecords.values()) {
+            rec.respond?.(toast("error", "服务已关闭"));
+            rec.done?.();
+          }
+          opRecords.clear();
+          return;
+        }
       }
     },
   });
 
   // 先投 startup 再订阅连接状态，确保 startup 永远位于队列首部且连接变化不丢事件。
   executor.post({ type: "startup" });
-  const unsubConnection = paseo.onConnectionState((connected) => {
-    if (!state.closed) {
+  unsubConnection = paseo.onConnectionState((connected) => {
+    if (!state.closed && !executor.isClosing()) {
       executor.post({ type: "paseoConnection", connected });
     }
   });
 
   function currentScope(): BindingScope | null {
-    if (state.closed || state.switching !== null || !state.bound) return null;
+    if (state.closed || executor.isClosing() || state.switching !== null || !state.bound) return null;
     return {
       generation: state.bound.generation,
       agentId: state.bound.agentId,
@@ -4620,21 +4758,21 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   return {
     handleText(msg: IncomingText): Promise<void> {
-      if (state.closed) return Promise.resolve();
+      if (state.closed || executor.isClosing()) return Promise.resolve();
       return new Promise<void>((resolve) => {
         executor.post({ type: "text", msg, done: trackDone(resolve) });
       });
     },
 
     handleCardAction(evt: IncomingCardAction): Promise<CardResponse> {
-      if (state.closed) return Promise.resolve(toast("error", "服务已关闭"));
+      if (state.closed || executor.isClosing()) return Promise.resolve(toast("error", "服务已关闭"));
       return new Promise<CardResponse>((resolve) => {
         executor.post({ type: "cardAction", evt, respond: trackRespond(resolve) });
       });
     },
 
     onTurnStarted(agentId: string, agentTitle: string, turnId: string | null): void {
-      if (!state.closed) executor.post({ type: "hookTurnStarted", agentId, agentTitle, turnId });
+      if (!state.closed && !executor.isClosing()) executor.post({ type: "hookTurnStarted", agentId, agentTitle, turnId });
     },
 
     onTurnEnded(
@@ -4644,13 +4782,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       outcome: TurnEndedOutcome,
       hookPaseo?: PaseoApi,
     ): void {
-      if (!state.closed) {
+      if (!state.closed && !executor.isClosing()) {
         executor.post({ type: "hookTurnEnded", agentId, agentTitle, turnId, outcome, hookPaseo });
       }
     },
 
     onPermissionRequested(agentId: string, agentTitle: string, permission: PendingPermission): void {
-      if (!state.closed) {
+      if (!state.closed && !executor.isClosing()) {
         executor.post({ type: "hookPermissionRequested", agentId, agentTitle, permission });
       }
     },
@@ -4661,13 +4799,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       requestId: string,
       resolution?: AgentPermissionResponse,
     ): void {
-      if (!state.closed) {
+      if (!state.closed && !executor.isClosing()) {
         executor.post({ type: "hookPermissionResolved", agentId, agentTitle, requestId, resolution });
       }
     },
 
     onAgentArchived(agentId: string, agentTitle: string): void {
-      if (!state.closed) executor.post({ type: "hookArchived", agentId, agentTitle });
+      if (!state.closed && !executor.isClosing()) executor.post({ type: "hookArchived", agentId, agentTitle });
     },
 
     currentScope,
@@ -4677,36 +4815,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     },
 
     async close(): Promise<void> {
-      if (state.closed) return;
-      state.closed = true;
-      clearAllTimers();
-      unsubConnection();
-      unsubscribeBound();
-      state.activeTokens.clear();
-      state.retiredTokens.clear();
-      state.navigationCards.clear();
-      state.backfilledRequests.clear();
-      pendingHistory.length = 0;
-
-      // 消费全部未调用的卡片回调与文字完成器（T22）
-      for (const respond of [...pendingCardResponds]) {
-        respond(toast("error", "服务已关闭"));
-      }
-      pendingCardResponds.clear();
-      for (const done of [...pendingTextDones]) {
-        done();
-      }
-      pendingTextDones.clear();
-      pendingPickerDone?.();
-      pendingPickerDone = undefined;
-
-      await executor.close();
-
-      for (const rec of opRecords.values()) {
-        rec.respond?.(toast("error", "服务已关闭"));
-        rec.done?.();
-      }
-      opRecords.clear();
+      await executor.close({ type: "close" });
     },
   };
 }

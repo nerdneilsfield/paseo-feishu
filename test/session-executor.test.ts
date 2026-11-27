@@ -1762,4 +1762,120 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toEqual(["wait-on-a2"]));
     await s.session.close();
   });
+
+  it("R4-1a: close() during shell_confirm save blocks post-close shellStart and responds 服务已关闭", async () => {
+    const s = await createBoundStack();
+    await s.session.idle();
+    await s.session.handleText(incoming("/shell rm -rf tmp", "sh-r4-1a"));
+    const confirmId = s.store.state.shellPending!.id;
+
+    const saveGate = deferred<boolean>();
+    let saveEntered = false;
+    s.store.saveBehavior = (next) => {
+      if (next.shellPending === null) {
+        saveEntered = true;
+        return saveGate.promise;
+      }
+      return true;
+    };
+
+    const pConfirm = s.session.handleCardAction({
+      messageId: "c-r4-1a",
+      chatId: CHAT,
+      action: { action: "shell_confirm", id: confirmId },
+    });
+    await vi.waitFor(() => expect(saveEntered).toBe(true));
+
+    const closing = s.session.close();
+    saveGate.resolve(true);
+    await closing;
+
+    expect(await pConfirm).toEqual({ toast: { type: "error", content: "服务已关闭" } });
+    expect(s.shell.started).toHaveLength(0);
+    expect(s.store.state.shellJobs).toHaveLength(0);
+  });
+
+  it("R4-1b: close() during inFlight save blocks dispatchSend, preserves unsent, and avoids post-close followUpWait timers", async () => {
+    // Part 1: donePrecheckSend save suspended -> close() -> dispatchSend never runs, restart restores m1 cleanly
+    const s = await createBoundStack();
+    s.paseo.readBehavior = async () => page({}, "busy", "t1", true);
+    await s.session.idle();
+    await s.session.handleText(incoming("safe-m1", "id-r4-1b"));
+
+    const saveGate = deferred<boolean>();
+    let precheckSaveEntered = false;
+    s.store.saveBehavior = (next) => {
+      if (next.inFlight["a1"]?.unsent === true) {
+        precheckSaveEntered = true;
+        return saveGate.promise;
+      }
+      return true;
+    };
+    s.paseo.readBehavior = async () => page({});
+    s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await vi.waitFor(() => expect(precheckSaveEntered).toBe(true));
+
+    const closing = s.session.close();
+    saveGate.resolve(true);
+    await closing;
+
+    expect(s.sends).toHaveLength(0);
+    expect(s.store.state.inFlight["a1"]?.unsent).toBe(true);
+    expect(s.store.state.queue["a1"] ?? []).toHaveLength(0);
+
+    const sReopen = await createBoundStack({ persisted: s.store.state });
+    await vi.waitFor(() => expect(sReopen.sends.map((x) => x.text)).toEqual(["safe-m1"]));
+    await sReopen.session.close();
+
+    // Part 2: doneRespondPermission suspended inside settleRequest save -> close() -> no followUpWait timer leak
+    vi.useFakeTimers();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const s2 = await createBoundStack({ deps: { idleFlushDelayMs: 40 } });
+      await vi.advanceTimersByTimeAsync(10);
+      await s2.session.idle();
+      const plan = makePlanPerm("req-r4-1b", "a1");
+      s2.paseo.pendings.set("a1", [plan]);
+      s2.session.onPermissionRequested("a1", "A1", plan);
+      await vi.advanceTimersByTimeAsync(0);
+      await s2.session.idle();
+      const cardMsg = s2.feishu.cards.at(-1)!;
+      const allowTok = extractBtnToken(cardMsg.card, "Implement");
+
+      const permSaveGate = deferred<boolean>();
+      let permSaveEntered = false;
+      s2.store.saveBehavior = (next) => {
+        if (next.decidedPermissions["req-r4-1b"]) {
+          permSaveEntered = true;
+          return permSaveGate.promise;
+        }
+        return true;
+      };
+
+      const pClick = s2.session.handleCardAction({
+        messageId: cardMsg.messageId,
+        chatId: CHAT,
+        action: { action: "permission_action", t: allowTok },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await pClick).toEqual({ toast: { type: "loading", content: "正在处理审批…" } });
+      while (!permSaveEntered) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+
+      const closing2 = s2.session.close();
+      permSaveGate.resolve(true);
+      await closing2;
+      await vi.advanceTimersByTimeAsync(200);
+
+      expect(vi.getTimerCount()).toBe(0);
+      const droppedLogs = errSpy.mock.calls.filter((args) =>
+        JSON.stringify(args).includes("executor.dropped"),
+      );
+      expect(droppedLogs).toHaveLength(0);
+    } finally {
+      errSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

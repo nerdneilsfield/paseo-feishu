@@ -202,4 +202,51 @@ describe("executor", () => {
     expect(log).toHaveBeenCalledWith("executor.close.dropped", expect.any(Error), { count: 1 });
     expect(log).toHaveBeenCalledWith("executor.dropped", expect.any(Error), { type: "b" });
   });
+
+  it("drops effects registered by an in-flight step once close() begins and runs optional finalEvent", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const startedEffects: string[] = [];
+    const seenOrder: string[] = [];
+    let closedInsideStepAfterAwait = false;
+    const log = vi.fn();
+    const exec = createExecutor<TestEvent, TestLabel>({
+      save: async () => {},
+      log,
+      step: async (e, ctx) => {
+        if (e.type === "a" && e.value === 1) {
+          seenOrder.push("step-a-start");
+          await gate;
+          closedInsideStepAfterAwait = ctx.isClosed();
+          seenOrder.push("step-a-end");
+          ctx.effect({
+            opId: ctx.nextOpId(),
+            label: { tag: "should-not-run" },
+            run: async () => {
+              startedEffects.push("ran");
+              return "ok";
+            },
+          });
+          return;
+        }
+        if (e.type === "b") {
+          seenOrder.push("final-b");
+        }
+      },
+    });
+    exec.post({ type: "a", value: 1 });
+    const closing = exec.close({ type: "b" });
+    expect(exec.isClosing()).toBe(true);
+    release();
+    await closing;
+    expect(closedInsideStepAfterAwait).toBe(true);
+    expect(startedEffects).toEqual([]);
+    expect(seenOrder).toEqual(["step-a-start", "step-a-end", "final-b"]);
+    expect(log).toHaveBeenCalledWith("executor.effects.dropped", expect.any(Error), {
+      type: "a",
+      count: 1,
+    });
+  });
 });
