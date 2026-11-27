@@ -413,3 +413,8 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 - **`/shell kill` PID 复用防误杀**（`2af660c`）：启动命令注入 `PASEO_FEISHU_JOB=<id>`；本进程直启且未退出子进程由 `liveChildren` 跟踪以保持全平台可靠终止；重启恢复任务仅在 Linux 读取 `/proc/<pid>/environ` 精确比对 `PASEO_FEISHU_JOB=<id>` 项，遇到不匹配、`/proc` 不可读或非 Linux 平台一律拒绝 `/shell kill` 并提示到宿主机核对（`test/shell.test.ts`, `R7-1`）。
 - **`steer`/`interrupt` 在途直发重启丢弃**（`58d04b8`）：`PersistedInFlight` 区分 `origin: "queue" | "direct_immediate"`；`queue` 出队与空闲 `queue` 直发保持重启放回 `queue[0]` 并依赖 `MessageReceipts` 幂等重放，而 `steer`/`interrupt` 直发在 `startup` 直接丢弃、标 `deliveries="rejected"` 并提示用户重发，不再延后变成普通排队消息（`R7-2`）。
 - **重启恢复已结束 `/shell` 任务先发结果后记 `notified`**（`R7-3`）：`shellRecoverStarting` 不再在发卡前预先持久化 `notified: true`，改为由 `sendShellResultEffect` 确认结果卡（或失败文本兜底）送达后在 `shellTail` 落盘 `notified: true`；`startup` 同步补发磁盘上 `endedAt !== null && !notified` 的未完成通知项，并以 `notifyingShellJobs` 防止同轮运行期并发重复派发。
+
+### 收尾轮局部修订
+- **`server/shell.ts` `exit`/`close` 同步监听与存活态检查**（`add6fae`）：在 `spawn` 后立即同步、先于任何 `await`（包括 `spawn`/`error` 等待与 `handle.close()`）挂载 `exit`/`close` 监听，并在入表和 `verifyJobPid` 双侧核验 `!exited && exitCode === null && signalCode === null`，杜绝子进程在 `await` 窗口提前退出被误信并引发 PID 复用误杀（`test/shell.test.ts`）。
+- **`steer`/`interrupt` 重启中性核对与先提示后删除**（`R7-2`）：不再断言“未发出”，改为先派发 `startupDirectNotice`（“可能已发出，也可能没有，请先在 Paseo 核对再决定是否重发”），待送达后再删除 `inFlight` 并将 `deliveries` 标为 `"unknown"`（送达前关闭或失败则在下次启动重提示）；因 `d8055b7` 从未发布且无真实部署状态，无 `origin` 的旧记录不做兼容、继续按 `queue` 处理。
+- **`/shell` 结果卡 Known Limits**：极少情况下结果卡可能漏发或重复，可用 `/shell log` 查看；写入中英文参考文档已知限制，不再扩展结果卡机制。
