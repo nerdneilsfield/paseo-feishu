@@ -2976,8 +2976,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
       case "startupDirectNotice": {
         if (!outcome.ok) {
-          logErr(`startupDirectNotice to ${short(label.chatId)}`, outcome.error, [label.text]);
-          return;
+          logError("session.failed", outcome.error, {
+            scope: `startupDirectNotice to ${short(label.chatId)}`,
+            agentId: short(label.agentId),
+            messageId: label.messageId,
+            excerpt: label.text.replace(/\s+/g, " ").slice(0, 120),
+          });
         }
         if (state.closed || ctx.isClosed()) return;
         let changed = false;

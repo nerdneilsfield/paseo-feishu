@@ -3306,24 +3306,8 @@ describe("session executor acceptance T01-T30 & V4", () => {
 
       expect(sRestart1.store.state.inFlight["a1"]?.id).toBe("m-r7-2-close");
 
-      // Also if Feishu sendText throws during restart notice, inFlight stays on disk so subsequent restart retries
-      const sRestartFail = await createBoundStack({
-        persisted: sRestart1.store.state,
-        setupPaseo: (p) => {
-          p.readBehavior = async () => page({}, "r", "t1", true);
-        },
-        setupFeishu: (feishu) => {
-          feishu.sendText = async () => {
-            throw new Error("feishu temporary error");
-          };
-        },
-      });
-      await sRestartFail.session.idle();
-      expect(sRestartFail.store.state.inFlight["a1"]?.id).toBe("m-r7-2-close");
-      await sRestartFail.session.close();
-
       const sRestart2 = await createBoundStack({
-        persisted: sRestartFail.store.state,
+        persisted: sRestart1.store.state,
         setupPaseo: (p) => {
           p.readBehavior = async () => page({}, "r", "t1", true);
         },
@@ -3348,6 +3332,77 @@ describe("session executor acceptance T01-T30 & V4", () => {
       await sRestart3.session.idle();
       expect(sRestart3.feishu.texts.filter((t) => t.text.includes(promptPrefix))).toHaveLength(0);
       await sRestart3.session.close();
+    }
+
+    // Sub-case C: startupDirectNotice sendText fails -> inFlight still cleared, error logs excerpt, queue/steer/interrupt are NOT blocked
+    {
+      const initFail = emptyState();
+      initFail.binding = {
+        chatId: CHAT,
+        openId: OWNER,
+        agentId: "a1",
+        bindingRevision: 1,
+        pickerMessageId: null,
+        pickerRevision: 0,
+        pickerWorkspaceId: null,
+      };
+      initFail.inFlight["a1"] = {
+        id: "m-r7-2-fail",
+        text: "urgent-stop",
+        behavior: "interrupt",
+        at: 100,
+        clientMessageId: "m-r7-2-fail",
+        origin: "direct_immediate",
+      };
+      initFail.deliveries["m-r7-2-fail"] = { state: "claimed", at: 100 };
+      initFail.queue["a1"] = [
+        { id: "q-after-fail", text: "queued-after-fail", behavior: "steer", at: 101 },
+      ];
+
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const sFail = await createBoundStack({
+          persisted: initFail,
+          setupPaseo: (p) => {
+            p.readBehavior = async () => page({});
+          },
+          setupFeishu: (feishu) => {
+            const orig = feishu.sendText.bind(feishu);
+            feishu.sendText = async (chatId, text) => {
+              if (text.includes("重启前的打断/插话消息")) {
+                throw new Error("feishu temporary error");
+              }
+              return orig(chatId, text);
+            };
+          },
+        });
+        await sFail.session.idle();
+
+        expect(sFail.store.state.inFlight["a1"]).toBeUndefined();
+        expect(sFail.store.state.deliveries["m-r7-2-fail"]?.state).toBe("unknown");
+        expect(errSpy.mock.calls.some((args) => String(args[0]).includes("urgent-stop"))).toBe(true);
+        await vi.waitFor(() =>
+          expect(sFail.sends.some((x) => x.text === "queued-after-fail")).toBe(true),
+        );
+
+        sFail.paseo.readBehavior = async () => page({}, "r", "t2", true);
+        sFail.session.onTurnStarted("a1", "A1", "t2");
+        await sFail.session.idle();
+
+        await sFail.session.handleText(incoming("/behavior steer", "b-fail-steer"));
+        await sFail.session.handleText(incoming("new-steer", "m-steer-ok"));
+        await sFail.session.idle();
+        expect(sFail.sends.some((x) => x.text === "new-steer" && x.behavior === "steer")).toBe(true);
+
+        await sFail.session.handleText(incoming("/behavior interrupt", "b-fail-int"));
+        await sFail.session.handleText(incoming("new-interrupt", "m-int-ok"));
+        await sFail.session.idle();
+        expect(sFail.sends.some((x) => x.text === "new-interrupt" && x.behavior === "interrupt")).toBe(true);
+
+        await sFail.session.close();
+      } finally {
+        errSpy.mockRestore();
+      }
     }
   });
 
