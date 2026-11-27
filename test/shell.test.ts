@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -138,7 +139,7 @@ describe("createShellPort", () => {
       expect(probe.job.status).toBe("running");
       await vi.waitFor(async () => expect(await revived.readTail(probe.job, 3000)).toContain("booted"));
 
-      await revived.kill(probe.job);
+      expect(await revived.kill(probe.job)).toEqual({ ok: true });
       const exited = await waitForExit(revived, probe.job);
       expect(exited.endedAt).not.toBeNull();
     } finally {
@@ -195,6 +196,101 @@ describe("createShellPort", () => {
     expect(probeMissing.kind).toBe("missing");
     expect(probeMissing.job.endedAt).not.toBeNull();
     expect(probeMissing.job.notified).toBe(true);
+  });
+
+  it("refuses kill and marks ended on real PID reuse or prefix collision on Linux", async () => {
+    const dir = await jobsDir();
+    const revived = createShellPort({ shell: "/bin/sh", jobsDir: dir, platform: "linux", procDir: "/proc" });
+
+    // Real unrelated detached process (no PASEO_FEISHU_JOB=j-reused)
+    const unrelated = spawn("/bin/sh", ["-c", "sleep 30"], { detached: true, stdio: "ignore" });
+    await new Promise<void>((resolve, reject) => {
+      unrelated.once("spawn", () => resolve());
+      unrelated.once("error", reject);
+    });
+    unrelated.unref();
+    const unrelatedPid = unrelated.pid!;
+    try {
+      await fs.writeFile(path.join(dir, "j-reused.pid"), String(unrelatedPid), "utf8");
+      await fs.writeFile(revived.logPath("j-reused"), "", "utf8");
+      const reusedJob: ShellJob = {
+        id: "j-reused",
+        command: "sleep 30",
+        cwd: "/tmp",
+        chatId: "c",
+        startedAt: 100,
+        endedAt: null,
+        exitCode: null,
+        pid: null,
+        logPath: revived.logPath("j-reused"),
+        notified: false,
+        status: "starting",
+      };
+
+      expect(await revived.kill(reusedJob)).toEqual({ ok: false, reason: "mismatch" });
+      expect(() => process.kill(unrelatedPid, 0)).not.toThrow();
+
+      const polled = await revived.poll(reusedJob);
+      expect(polled.endedAt).not.toBeNull();
+      expect(polled.exitCode).toBeNull();
+
+      const probed = await revived.probeStarting(reusedJob);
+      expect(probed.kind).toBe("recovered");
+      expect(probed.job.endedAt).not.toBeNull();
+      expect(probed.job.exitCode).toBeNull();
+    } finally {
+      try {
+        process.kill(-unrelatedPid, "SIGKILL");
+      } catch {}
+    }
+
+    // Prefix collision: real job j-pref-10 must not match PASEO_FEISHU_JOB=j-pref-1
+    const port = createShellPort({ shell: "/bin/sh", jobsDir: dir, platform: "linux", procDir: "/proc" });
+    const prefJob10 = await port.start({ id: "j-pref-10", command: "sleep 30", cwd: "/tmp", chatId: "c" });
+    try {
+      const wrongPrefix: ShellJob = { ...prefJob10, id: "j-pref-1" };
+      expect(await revived.kill(wrongPrefix)).toEqual({ ok: false, reason: "mismatch" });
+      expect(() => process.kill(prefJob10.pid!, 0)).not.toThrow();
+    } finally {
+      await port.kill(prefJob10);
+      await waitForExit(port, prefJob10);
+    }
+  });
+
+  it("refuses kill for recovered jobs on non-Linux or unreadable /proc while keeping same-process kill working", async () => {
+    const dir = await jobsDir();
+    const darwinPort = createShellPort({
+      shell: "/bin/sh",
+      jobsDir: dir,
+      platform: "darwin",
+      procDir: "/nonexistent-proc-dir",
+    });
+    const liveJob = await darwinPort.start({ id: "j-darwin", command: "sleep 30", cwd: "/tmp", chatId: "c" });
+    try {
+      const revivedDarwin = createShellPort({
+        shell: "/bin/sh",
+        jobsDir: dir,
+        platform: "darwin",
+      });
+      expect(await revivedDarwin.kill(liveJob)).toEqual({ ok: false, reason: "unverified" });
+      const darwinProbe = await revivedDarwin.probeStarting({ ...liveJob, pid: null, status: "starting" });
+      expect(darwinProbe.kind).toBe("log_only");
+
+      const revivedBadProc = createShellPort({
+        shell: "/bin/sh",
+        jobsDir: dir,
+        platform: "linux",
+        procDir: path.join(dir, "missing-proc"),
+      });
+      expect(await revivedBadProc.kill(liveJob)).toEqual({ ok: false, reason: "unverified" });
+
+      // Same-process live child still succeeds on non-Linux via liveChildren
+      expect(await darwinPort.kill(liveJob)).toEqual({ ok: true });
+      const ended = await waitForExit(darwinPort, liveJob);
+      expect(ended.endedAt).not.toBeNull();
+    } finally {
+      await darwinPort.kill(liveJob);
+    }
   });
 });
 

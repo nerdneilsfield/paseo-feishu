@@ -135,6 +135,10 @@ export interface PendingShellCommand {
 /** 最多保留多少条 shell 任务记录。 */
 export const SHELL_JOB_LIMIT = 20;
 
+export type ShellKillResult =
+  | { ok: true }
+  | { ok: false; reason: "no_pid" | "mismatch" | "unverified" | "not_alive" };
+
 /**
  * 执行宿主机命令的端口。故意不放进 PaseoPort：这条路径与 daemon 无关，
  * 是插件自己开进程，混在一起会让「端口只暴露 Paseo 操作」这条约束失效。
@@ -150,8 +154,8 @@ export interface ShellPort {
   poll(job: ShellJob): Promise<ShellJob>;
   /** 日志尾部；超出 maxChars 时从尾部截断并注明。 */
   readTail(job: ShellJob, maxChars: number): Promise<string>;
-  /** 结束整个进程组。 */
-  kill(job: ShellJob): Promise<void>;
+  /** 校验目标进程身份后结束整个进程组。 */
+  kill(job: ShellJob): Promise<ShellKillResult>;
 }
 
 /** 命令与宿主机交互的方式：默认继承 daemon 的 shell。 */
@@ -160,6 +164,10 @@ export interface ShellConfig {
   shell: string;
   /** 日志与退出码文件的目录。 */
   jobsDir: string;
+  /** 可选覆盖平台（测试用，默认 process.platform）。 */
+  platform?: NodeJS.Platform;
+  /** 可选覆盖 /proc 目录（测试用，默认 "/proc"）。 */
+  procDir?: string;
 }
 
 /** 用户可选的消息处置方式。queue 是插件实现的，另外两个对应上游协议。 */

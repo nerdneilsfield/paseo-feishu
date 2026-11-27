@@ -1837,10 +1837,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           label: { kind: "shellKill", chatId: msg.chatId, job },
           run: async () => {
             const settled = await deps.shell.poll(job).catch(() => job);
-            if (settled.endedAt !== null) return { alreadyEnded: true, noPid: false, settled };
-            if (settled.pid === null) return { alreadyEnded: false, noPid: true, settled };
-            await deps.shell.kill(settled);
-            return { alreadyEnded: false, noPid: false, settled };
+            if (settled.endedAt !== null) return { outcome: "already_ended" as const, settled };
+            const res = await deps.shell.kill(settled);
+            return { outcome: res.ok ? ("signaled" as const) : res.reason, settled };
           },
         });
         return;
@@ -4568,7 +4567,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             } else if (probe.kind === "log_only") {
               pendingNotices.push({
                 chatId: merged.chatId,
-                text: `重启前启动中的任务 #${merged.id} 已找回日志文件（${merged.logPath}），尚未拿到 PID；可用 /shell log ${merged.id} 查看输出，如需终止请到宿主机核对。`,
+                text:
+                  merged.pid !== null
+                    ? `重启前启动中的任务 #${merged.id} 已找回日志文件（${merged.logPath}），但无法核实目标 PID 身份；可用 /shell log ${merged.id} 查看输出，如需终止请到宿主机核对。`
+                    : `重启前启动中的任务 #${merged.id} 已找回日志文件（${merged.logPath}），尚未拿到 PID；可用 /shell log ${merged.id} 查看输出，如需终止请到宿主机核对。`,
               });
             } else if (probe.kind === "missing") {
               const { status: _drop, ...rest } = merged;
@@ -4604,13 +4606,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           opRec?.done?.();
           return;
         }
-        const { alreadyEnded, noPid, settled } = outcome.value as {
-          alreadyEnded: boolean;
-          noPid: boolean;
+        const { outcome: killOutcome, settled } = outcome.value as {
+          outcome: "signaled" | "already_ended" | "no_pid" | "mismatch" | "unverified" | "not_alive";
           settled: ShellJob;
         };
         const idx = state.persisted.shellJobs.findIndex((j) => j.id === label.job.id);
-        let mergedEnded = alreadyEnded;
+        let mergedEnded = killOutcome === "already_ended" || killOutcome === "not_alive";
         let changed = false;
         if (idx >= 0) {
           const prev = state.persisted.shellJobs[idx]!;
@@ -4636,27 +4637,25 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           if (!state.persisted.shellJobs.some((j) => j.endedAt === null && j.status !== "starting")) {
             stopShellPoller();
           }
-          emitSendText(
-            ctx,
-            label.chatId,
-            alreadyEnded ? `#${label.job.id} 已经结束了。` : `已向 #${label.job.id} 发送终止信号。`,
-            [],
-            opRec?.done,
-          );
+          const endedReply =
+            killOutcome === "signaled"
+              ? `已向 #${label.job.id} 发送终止信号。`
+              : killOutcome === "mismatch" || killOutcome === "unverified"
+                ? `#${label.job.id} 无法核实目标进程身份（可能已退出并发生 PID 复用，或当前系统不支持 /proc 校验），已拒绝发送终止信号，请到宿主机核对（日志：${label.job.logPath}）。`
+                : `#${label.job.id} 已经结束了。`;
+          emitSendText(ctx, label.chatId, endedReply, [], opRec?.done);
           return;
         }
-        if (noPid) {
+        if (killOutcome !== "signaled") {
           if (changed) {
             if (!(await ctx.save())) state.saveRetryPending = true;
             if (ctx.isClosed()) return;
           }
-          emitSendText(
-            ctx,
-            label.chatId,
-            `#${label.job.id} 尚未记录到 PID，无法通过 /shell kill 终止，请到宿主机核对（日志：${label.job.logPath}）。`,
-            [],
-            opRec?.done,
-          );
+          const refuseReply =
+            killOutcome === "no_pid"
+              ? `#${label.job.id} 尚未记录到 PID，无法通过 /shell kill 终止，请到宿主机核对（日志：${label.job.logPath}）。`
+              : `#${label.job.id} 无法核实目标进程身份（可能已退出并发生 PID 复用，或当前系统不支持 /proc 校验），已拒绝发送终止信号，请到宿主机核对（日志：${label.job.logPath}）。`;
+          emitSendText(ctx, label.chatId, refuseReply, [], opRec?.done);
           return;
         }
         emitSendText(ctx, label.chatId, `已向 #${label.job.id} 发送终止信号。`, [], opRec?.done);

@@ -2273,7 +2273,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
     s1.shell.kill = async (job) => {
       killEntered.resolve();
       await killGate.promise;
-      await origKill(job);
+      return origKill(job);
     };
 
     const pKill = s1.session.handleText(incoming(`/shell kill ${job1Id}`, "sh-r4-7-kill1"));
@@ -2723,6 +2723,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
     reopenShell.kill = async (job) => {
       killedJobs.push(job);
       reopenShell.killed.push(job.id);
+      return { ok: true };
     };
     const sReopen = await createBoundStack({ persisted: sPostFail.store.state, shell: reopenShell });
     await sReopen.session.idle();
@@ -3186,5 +3187,47 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await s4.session.handleText(incoming("fail-claimed-save", "m-r6-2d"));
     expect(s4.sends.map((x) => x.text)).toEqual(["fail-claimed-save"]);
     await s4.session.close();
+  });
+
+  it("R7-1: /shell kill refuses mismatch or unverified PID identity and instructs user to verify on host", async () => {
+    for (const reason of ["mismatch", "unverified"] as const) {
+      const init = emptyState();
+      init.binding = {
+        chatId: CHAT,
+        openId: OWNER,
+        agentId: "a1",
+        bindingRevision: 1,
+        pickerMessageId: null,
+        pickerRevision: 0,
+        pickerWorkspaceId: null,
+      };
+      init.shellJobs = [
+        {
+          id: `job-r7-1-${reason}`,
+          command: "sleep 60",
+          cwd: "/tmp/ws-a1",
+          chatId: CHAT,
+          startedAt: 100,
+          endedAt: null,
+          exitCode: null,
+          pid: 54321,
+          logPath: `/tmp/job-r7-1-${reason}.log`,
+          notified: false,
+          status: "running",
+        },
+      ];
+      const sh = fakeShell();
+      sh.killBehavior = async () => ({ ok: false, reason });
+      const s = await createBoundStack({ persisted: init, shell: sh });
+      await s.session.idle();
+
+      await s.session.handleText(incoming(`/shell kill job-r7-1-${reason}`, `k-${reason}`));
+      await s.session.idle();
+      expect(s.feishu.texts.at(-1)?.text).toContain("无法核实目标进程身份");
+      expect(s.feishu.texts.at(-1)?.text).toContain("已拒绝发送终止信号");
+      expect(s.feishu.texts.at(-1)?.text).toContain("宿主机核对");
+      expect(s.feishu.texts.some((t) => t.text.includes("已向 #"))).toBe(false);
+      await s.session.close();
+    }
   });
 });

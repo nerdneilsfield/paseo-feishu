@@ -1,4 +1,4 @@
-import type { ShellJob, ShellPort, ShellStartingProbe } from "../server/contracts.js";
+import type { ShellJob, ShellKillResult, ShellPort, ShellStartingProbe } from "../server/contracts.js";
 
 export interface FakeShell extends ShellPort {
   started: Array<{ id: string; command: string; cwd: string; chatId: string }>;
@@ -9,6 +9,7 @@ export interface FakeShell extends ShellPort {
   recoveredPids: Map<string, number>;
   logExists: Set<string>;
   probeBehavior?: (job: ShellJob) => Promise<ShellStartingProbe>;
+  killBehavior?: (job: ShellJob) => Promise<ShellKillResult>;
 }
 
 /**
@@ -67,7 +68,14 @@ export function fakeShell(now: () => number = Date.now): FakeShell {
       return port.exit?.output ?? "";
     },
     async kill(job) {
+      if (port.killBehavior) {
+        const res = await port.killBehavior(job);
+        if (res.ok) port.killed.push(job.id);
+        return res;
+      }
+      if (job.pid === null) return { ok: false, reason: "no_pid" };
       port.killed.push(job.id);
+      return { ok: true };
     },
   };
   return port;
