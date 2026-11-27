@@ -24,6 +24,7 @@ import type {
   PersistedState,
   PrecheckResult,
   QueuedMessage,
+  ReplyView,
   RespondPermissionResult,
   SendBehavior,
   SendOptions,
@@ -977,9 +978,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       const fin = turn.finalizePending;
       turn.finalizePending = null;
       turn.pendingView = null;
-      const fallbackText = `${fin.reminder}${fin.view.text ? `\n${fin.view.text}` : ""}`;
+      const fallbackText =
+        fin.reminder !== undefined
+          ? `${fin.reminder}${fin.view.text ? `\n${fin.view.text}` : ""}`
+          : undefined;
       if (turn.creationFailed) {
-        emitSendText(ctx, fin.chatId, fallbackText);
+        if (fallbackText !== undefined) emitSendText(ctx, fin.chatId, fallbackText);
         return;
       }
       const opId = ctx.nextOpId();
@@ -995,8 +999,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           generation,
           chatId: fin.chatId,
           isFinalize: true,
-          reminder: fin.reminder,
-          fallbackText,
+          ...(fin.reminder !== undefined ? { reminder: fin.reminder } : {}),
+          ...(fallbackText !== undefined ? { fallbackText } : {}),
         },
         run: () =>
           withTimeout<string | void>(
@@ -1073,12 +1077,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     bound: BoundView,
     turn: TurnCard,
     view: ReturnType<typeof buildFinalTurnView>["view"],
-    reminder: string,
+    reminder?: string,
   ): void {
     clearTurnCardDue(bound.agentId, bound.generation, turn.startedSeq);
     turn.sealed = true;
     turn.pendingView = null;
-    turn.finalizePending = { view, reminder, chatId: bound.chatId };
+    turn.finalizePending = { view, ...(reminder !== undefined ? { reminder } : {}), chatId: bound.chatId };
     drainTurnCardWrite(ctx, bound.agentId, bound.generation, bound.chatId, turn);
   }
 
@@ -2637,11 +2641,15 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const bound = state.bound;
     if (!bound || bound.agentId !== event.agentId) return;
 
+    const canAttachToBoundTurn =
+      bound.turn !== null &&
+      (!bound.turn.sealed || (bound.turn.sealedBySnapshot === true && !bound.turn.hookEnded));
+
     let key: string;
     if (event.turnId !== null) {
       key = `${bound.agentId}:${event.turnId}`;
-    } else if (bound.turn && !bound.turn.sealed) {
-      key = `${bound.agentId}:anon:${bound.turn.startedSeq}`;
+    } else if (canAttachToBoundTurn) {
+      key = `${bound.agentId}:anon:${bound.turn!.startedSeq}`;
     } else {
       return;
     }
@@ -2653,13 +2661,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (ctx.isClosed()) return;
 
     const matchesActiveTurn =
-      bound.turn !== null &&
-      !bound.turn.sealed &&
-      (bound.turn.id === event.turnId || bound.turn.id === null);
+      canAttachToBoundTurn &&
+      (bound.turn!.id === event.turnId || bound.turn!.id === null);
 
     const matchedTurn = matchesActiveTurn ? bound.turn! : null;
     if (matchedTurn) {
       matchedTurn.sealed = true;
+      matchedTurn.hookEnded = true;
       bound.lastTurnSealedSeq = state.eventSeq;
       clearTurnCardDue(bound.agentId, bound.generation, matchedTurn.startedSeq);
     }
@@ -3793,30 +3801,27 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         if (turnDecision === "seal_on_idle") {
           const t = bound.turn!;
           t.sealed = true;
+          t.sealedBySnapshot = true;
           bound.lastTurnSealedSeq = state.eventSeq;
           if (t.id !== null) bound.lastEndedTurnId = t.id;
-          const notifyKey =
-            t.id !== null ? `${bound.agentId}:${t.id}` : `${bound.agentId}:anon:${t.startedSeq}`;
-          const alreadyNotified = state.persisted.notified.some((n) => n.key === notifyKey);
-          if (!alreadyNotified) {
-            state.persisted.notified.push({ key: notifyKey, at: now() });
-            trimPersistedInMemory(state.persisted);
-            if (!(await ctx.save())) state.saveRetryPending = true;
-            if (ctx.isClosed()) return;
+          clearTurnCardDue(bound.agentId, bound.generation, t.startedSeq);
+          // 快照见空闲只做中性收尾：绝不写死 completed，也不占用 notified 去重键（由真实 hookTurnEnded 定夺终态）。
+          if (t.messageId !== null || t.writingOpId !== null) {
+            const ts = now();
             const proj = projectTurnView({
               page,
               turnId: t.id,
               fallbackTitle: bound.title,
-              now: now(),
+              now: ts,
             });
-            const built = buildFinalTurnView({
-              agentTitle: page.agent?.title ?? bound.title,
-              outcome: { kind: "completed" },
-              text: proj.text,
+            const neutralView: ReplyView = {
+              title: page.agent?.title ?? bound.title,
+              phase: "已结束（状态待核对）",
+              updatedAt: ts,
+              text: proj.text || t.view.text,
               incomplete: true,
-              now: now(),
-            });
-            finalizeTurnCard(ctx, bound, t, built.view, built.reminder);
+            };
+            finalizeTurnCard(ctx, bound, t, neutralView, undefined);
           }
         } else if (turnDecision === "backfill_id") {
           bound.turn!.id = activeId;
@@ -3900,9 +3905,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             if (typeof outcome.value === "string" && !turn.messageId) {
               turn.messageId = outcome.value;
             }
-            emitSendText(ctx, label.chatId, label.reminder!);
-          } else {
-            emitSendText(ctx, label.chatId, label.fallbackText!);
+            if (label.reminder !== undefined) {
+              emitSendText(ctx, label.chatId, label.reminder);
+            }
+          } else if (label.fallbackText !== undefined) {
+            emitSendText(ctx, label.chatId, label.fallbackText);
           }
           drainTurnCardWrite(ctx, label.agentId, label.generation, label.chatId, turn);
           return;

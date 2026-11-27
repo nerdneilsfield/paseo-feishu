@@ -1313,11 +1313,15 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(s.feishu.cards).toHaveLength(1); // updated same card, no second card created!
 
-    // End while disconnected -> reconnect snapshot seals it
+    // End while disconnected -> reconnect snapshot seals it neutrally without fabricating completed or occupying notified
     s.paseo.ready = false;
     s.paseo.readBehavior = async () => page({});
     s.paseo.ready = true;
-    await vi.waitFor(() => expect(s.feishu.texts.some((t) => t.text.includes("已完成"))).toBe(true));
+    await vi.waitFor(() =>
+      expect(s.feishu.updates.some((u) => JSON.stringify(u.card).includes("已结束（状态待核对）"))).toBe(true),
+    );
+    expect(s.feishu.texts.some((t) => t.text.includes("已完成"))).toBe(false);
+    expect(s.store.state.notified.some((n) => n.key === "a1:t-bf")).toBe(false);
 
     // Stale snapshot claiming t-bf is running must be ignored (no new card, no resurrect)
     const cardsBeforeStale = s.feishu.cards.length;
@@ -2079,5 +2083,79 @@ describe("session executor acceptance T01-T30 & V4", () => {
     expect(s.sends.map((x) => x.text)).toEqual(["after-retry-ok"]);
     expect(s.store.state.decidedPermissions["req-r4-4"]?.decision).toBe("allow");
     await s.session.close();
+  });
+
+  it("R4-6: seal_on_idle updates card neutrally without occupying notified so subsequent failed/canceled hookTurnEnded delivers real outcome", async () => {
+    // Sub-case 1: failed turn
+    const s1 = await createBoundStack();
+    s1.paseo.readBehavior = async () => page({}, "working", "t1", true);
+    s1.session.onTurnStarted("a1", "A1", "t1");
+    await vi.waitFor(() => expect(s1.feishu.cards).toHaveLength(1));
+    const card1Id = s1.feishu.cards[0]!.messageId;
+
+    // Idle snapshot arrives BEFORE hookTurnEnded
+    s1.paseo.readBehavior = async () => page({}, "working", "t1", false);
+    s1.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "idle?" } });
+    await vi.waitFor(() =>
+      expect(
+        s1.feishu.updates.some(
+          (u) => u.messageId === card1Id && JSON.stringify(u.card).includes("已结束（状态待核对）"),
+        ),
+      ).toBe(true),
+    );
+    expect(s1.store.state.notified.some((n) => n.key === "a1:t1")).toBe(false);
+    expect(s1.feishu.texts).toHaveLength(0);
+
+    // Real failed hook arrives -> must not be deduped, updates same card & sends real reminder
+    s1.paseo.readBehavior = async (aid, opts) => ({
+      ...page({ agentId: aid }, "working", "t1", false),
+      entries: [
+        {
+          provider: "codex",
+          turnId: "t1",
+          timestamp: "now",
+          seqStart: 1,
+          seqEnd: 1,
+          sourceSeqRanges: [],
+          collapsed: [],
+          item: { type: "assistant_message", text: "partial error trace" },
+        },
+      ],
+    });
+    s1.session.onTurnEnded("a1", "A1", "t1", { kind: "failed", error: { message: "boom" } });
+    await s1.session.idle();
+    expect(s1.feishu.cards).toHaveLength(1);
+    const lastUpdate1 = JSON.stringify(s1.feishu.updates.at(-1));
+    expect(lastUpdate1).toContain(card1Id);
+    expect(lastUpdate1).toContain("失败");
+    expect(s1.feishu.texts.map((t) => t.text)).toEqual(["A1 · 失败：boom"]);
+    expect(s1.store.state.notified.some((n) => n.key === "a1:t1")).toBe(true);
+    await s1.session.close();
+
+    // Sub-case 2: canceled turn
+    const s2 = await createBoundStack();
+    s2.paseo.readBehavior = async () => page({}, "working-2", "t2", true);
+    s2.session.onTurnStarted("a1", "A1", "t2");
+    await vi.waitFor(() => expect(s2.feishu.cards).toHaveLength(1));
+    const card2Id = s2.feishu.cards[0]!.messageId;
+
+    s2.paseo.readBehavior = async () => page({}, "working-2", "t2", false);
+    s2.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "stop" } });
+    await vi.waitFor(() =>
+      expect(
+        s2.feishu.updates.some(
+          (u) => u.messageId === card2Id && JSON.stringify(u.card).includes("已结束（状态待核对）"),
+        ),
+      ).toBe(true),
+    );
+    expect(s2.store.state.notified.some((n) => n.key === "a1:t2")).toBe(false);
+
+    s2.session.onTurnEnded("a1", "A1", "t2", { kind: "canceled", reason: "user" });
+    await s2.session.idle();
+    expect(s2.feishu.cards).toHaveLength(1);
+    expect(JSON.stringify(s2.feishu.updates.at(-1))).toContain("已取消");
+    expect(s2.feishu.texts.map((t) => t.text)).toEqual(["A1 · 已取消：user"]);
+    expect(s2.store.state.notified.some((n) => n.key === "a1:t2")).toBe(true);
+    await s2.session.close();
   });
 });

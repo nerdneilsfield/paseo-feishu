@@ -108,6 +108,8 @@ export interface RequestRecord {
 export interface TurnCard {
   id: string | null;
   sealed: boolean;
+  sealedBySnapshot?: boolean;
+  hookEnded?: boolean;
   messageId: string | null;
   creationFailed: boolean;
   startedSeq: number;
@@ -116,7 +118,7 @@ export interface TurnCard {
   writingOpId: OpId | null;
   lastWriteAt: number;
   pendingView: ReplyView | null;
-  finalizePending: { view: ReplyView; reminder: string; chatId: string } | null;
+  finalizePending: { view: ReplyView; reminder?: string; chatId: string } | null;
 }
 
 /** 无活跃回合命令与慢启动回执追踪（仅 3 字段）。 */
