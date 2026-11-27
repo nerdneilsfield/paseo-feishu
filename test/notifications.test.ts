@@ -203,7 +203,6 @@ async function setupE2E(opts: { bound?: boolean; readBackTimeoutMs?: number } = 
     if (name === "agent.turn_ended") {
       const e = payload as { turnId?: string | null; timeline?: FinalItem[] };
       const tid = e.turnId ?? "turn-1";
-      if (e.turnId) emitTurnStarted(e.turnId);
       if (pages === null) setTimeline(tid, e.timeline ?? []);
     }
     await h(payload as never, { paseo: hookPaseo } as never);
@@ -493,5 +492,29 @@ describe("notifications + real session executor integration", () => {
     ).toBe(true);
     expect(t.feishu.sendText.mock.calls.map(([, txt]) => txt).join("\n")).toContain("被归档前排队的任务");
     await t.session.close();
+  });
+
+  it("turns without prior turn_started render a final card, and late old turns bound fallback text to 12k", async () => {
+    // 1. Direct agent.turn_ended without prior turn_started still creates & seals a final reply card + reminder
+    const tDirect = await setupE2E();
+    await tDirect.emit("agent.turn_ended", turnEvent({ kind: "completed" }, [{ type: "assistant_message", text: "直达正文" }], "turn-direct-no-start"));
+    expect(tDirect.feishu.sendCard).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(tDirect.feishu.sendCard.mock.calls[0])).toContain("直达正文");
+    expect(tDirect.feishu.sendText.mock.calls.map(([, txt]) => txt)).toContain("Relay · 已完成");
+    await tDirect.session.close();
+
+    // 2. Late old turn (>12,000 chars) while newer unsealed turn-new is active sends bounded text notice without altering turn-new card
+    const tLate = await setupE2E();
+    tLate.emitTurnStarted("turn-new");
+    tLate.setTimeline("turn-old-12345", [{ type: "assistant_message", text: "X".repeat(13_000) }]);
+    await tLate.emit("agent.turn_ended", turnEvent({ kind: "completed" }, [{ type: "assistant_message", text: "X".repeat(13_000) }], "turn-old-12345"));
+    expect(tLate.feishu.sendCard).not.toHaveBeenCalled();
+    expect(tLate.feishu.updateCard).not.toHaveBeenCalled();
+    expect(tLate.feishu.sendText).toHaveBeenCalledTimes(1);
+    const notice = tLate.feishu.sendText.mock.calls[0]![1];
+    expect(notice).toContain("turn-old");
+    expect(notice).toContain("截断");
+    expect(notice.length).toBeLessThan(13_000);
+    await tLate.session.close();
   });
 });

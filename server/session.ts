@@ -2688,17 +2688,25 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       canAttachToBoundTurn &&
       (bound.turn!.id === event.turnId || bound.turn!.id === null);
 
-    const matchedTurn = matchesActiveTurn ? bound.turn! : null;
+    let matchedTurn = matchesActiveTurn ? bound.turn! : null;
     if (matchedTurn) {
       matchedTurn.sealed = true;
       matchedTurn.hookEnded = true;
       bound.lastTurnSealedSeq = state.eventSeq;
       clearTurnCardDue(bound.agentId, bound.generation, matchedTurn.startedSeq);
+    } else if (event.turnId !== null && (!bound.turn || bound.turn.sealed)) {
+      const oneShot = createTurnCardObj(event.turnId, event.agentTitle || bound.title, state.eventSeq);
+      oneShot.sealed = true;
+      oneShot.hookEnded = true;
+      bound.turn = oneShot;
+      bound.lastTurnSealedSeq = state.eventSeq;
+      matchedTurn = oneShot;
     }
 
     // 清除对应的 bound.sent：匹配本轮、或空闲极速回合（B2: !bound.turn || bound.turn.sealed）。
     if (bound.sent !== null) {
-      const matchedSentTurn = matchedTurn !== null && matchedTurn.startedSeq >= bound.sent.armedAtSeq;
+      const matchedSentTurn =
+        matchesActiveTurn && matchedTurn !== null && matchedTurn.startedSeq >= bound.sent.armedAtSeq;
       const fastIdleTurn =
         (!bound.turn || bound.turn.sealed) &&
         event.turnId !== null &&
@@ -3931,7 +3939,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           return;
         }
         // 迟到的旧回合（未匹配当前正在进行的 turnCard）：另发带轮次号的独立文字通知，不修改当前回复卡。
-        const suffix = `（轮次 ${label.turnId.slice(0, 8)}）${res.text ? `\n${res.text}` : ""}`;
+        const suffix = `（轮次 ${label.turnId.slice(0, 8)}）${built.view.text ? `\n${built.view.text}` : ""}`;
         emitSendText(ctx, label.chatId, `${built.reminder}${suffix}`);
         return;
       }
