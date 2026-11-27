@@ -51,7 +51,7 @@ export function defaultShell(env: NodeJS.ProcessEnv): string {
 export function createShellPort(config: ShellConfig): ShellPort {
   const platform = config.platform ?? process.platform;
   const procDir = config.procDir ?? "/proc";
-  const liveChildren = new Map<string, { pid: number; exited: boolean }>();
+  const liveChildren = new Map<string, { pid: number; child: ChildProcess; exited: boolean }>();
 
   const logPathFor = (id: string): string => path.join(config.jobsDir, `${id}.log`);
   const pidPath = (id: string): string => path.join(config.jobsDir, `${id}.pid`);
@@ -85,7 +85,17 @@ export function createShellPort(config: ShellConfig): ShellPort {
     pid: number,
   ): Promise<"match" | "mismatch" | "unverifiable"> => {
     const live = liveChildren.get(jobId);
-    if (live && live.pid === pid && !live.exited) return "match";
+    if (live) {
+      if (
+        live.pid === pid &&
+        !live.exited &&
+        live.child.exitCode === null &&
+        live.child.signalCode === null
+      ) {
+        return "match";
+      }
+      liveChildren.delete(jobId);
+    }
     if (platform !== "linux") return "unverifiable";
     const environRaw = await fs.readFile(path.join(procDir, String(pid), "environ"), "utf8").catch(() => null);
     if (environRaw === null) return "unverifiable";
@@ -134,6 +144,15 @@ export function createShellPort(config: ShellConfig): ShellPort {
         `(\n${command}\n)\nprintf '%s' $? > "$PASEO_FEISHU_EXIT"\n`;
       const handle = await fs.open(logPath, "a", 0o600);
       let child: ChildProcess;
+      let childExited = false;
+      const onChildExited = () => {
+        childExited = true;
+        const cur = liveChildren.get(id);
+        if (cur && cur.child === child) {
+          cur.exited = true;
+          liveChildren.delete(id);
+        }
+      };
       try {
         child = spawn(config.shell, ["-c", script], {
           cwd,
@@ -148,6 +167,9 @@ export function createShellPort(config: ShellConfig): ShellPort {
             PASEO_FEISHU_JOB: id,
           },
         });
+        // 必须在 spawn 后立刻同步挂载 exit/close 监听，避免在 await spawn/handle.close 期间子进程已退出却漏收事件。
+        child.once("exit", onChildExited);
+        child.once("close", onChildExited);
         // spawn 失败（cwd 不存在、shell 没有执行权限）是异步的 error 事件；
         // 不接住它就是一个未处理的 error，会把 daemon 整个带下去。
         const failure = await new Promise<Error | null>((resolve) => {
@@ -164,15 +186,14 @@ export function createShellPort(config: ShellConfig): ShellPort {
       } finally {
         await handle.close();
       }
-      if (typeof child.pid === "number" && child.pid > 0) {
-        const track = { pid: child.pid, exited: false };
-        liveChildren.set(id, track);
-        const markExited = () => {
-          track.exited = true;
-          if (liveChildren.get(id) === track) liveChildren.delete(id);
-        };
-        child.once("exit", markExited);
-        child.once("close", markExited);
+      if (
+        typeof child.pid === "number" &&
+        child.pid > 0 &&
+        !childExited &&
+        child.exitCode === null &&
+        child.signalCode === null
+      ) {
+        liveChildren.set(id, { pid: child.pid, child, exited: false });
       }
       child.unref();
       if (typeof child.pid === "number" && child.pid > 0) {

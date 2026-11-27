@@ -292,6 +292,101 @@ describe("createShellPort", () => {
       await darwinPort.kill(liveJob);
     }
   });
+
+  it("does not trust liveChildren when child exits during start() awaits before PID reuse", async () => {
+    const dir = await jobsDir();
+    const fakeProcDir = path.join(dir, "fake-proc");
+    await fs.mkdir(fakeProcDir, { recursive: true });
+    const realProcessKill = process.kill.bind(process);
+    const origOpen = fs.open.bind(fs);
+    const sigtermTargets: number[] = [];
+
+    const openSpy = vi.spyOn(fs, "open").mockImplementation(async (filePath, flags, mode) => {
+      const handle = await origOpen(filePath, flags, mode);
+      const pathStr = String(filePath);
+      if (pathStr.endsWith(".log")) {
+        const jobId = path.basename(pathStr, ".log");
+        const pidFile = path.join(path.dirname(pathStr), `${jobId}.pid`);
+        const origClose = handle.close.bind(handle);
+        handle.close = async () => {
+          const deadline = Date.now() + 5000;
+          let recordedPid: number | null = null;
+          while (Date.now() < deadline) {
+            const raw = await fs.readFile(pidFile, "utf8").catch(() => null);
+            if (raw && raw.trim() !== "") {
+              const parsed = Number.parseInt(raw.trim(), 10);
+              if (Number.isInteger(parsed) && parsed > 0) recordedPid = parsed;
+            }
+            if (recordedPid !== null) {
+              let stillAlive = true;
+              try {
+                realProcessKill(recordedPid, 0);
+              } catch {
+                stillAlive = false;
+              }
+              if (!stillAlive) break;
+            }
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          // Let Node deliver ChildProcess exit/close before handle.close() resolves
+          await new Promise((r) => setTimeout(r, 25));
+          return origClose();
+        };
+      }
+      return handle;
+    });
+
+    try {
+      const linuxPort = createShellPort({
+        shell: "/bin/sh",
+        jobsDir: dir,
+        platform: "linux",
+        procDir: fakeProcDir,
+      });
+      const linuxJob = await linuxPort.start({
+        id: "j-early-exit-linux",
+        command: "kill -KILL $$",
+        cwd: "/tmp",
+        chatId: "c",
+      });
+      expect(linuxJob.pid).not.toBeNull();
+      const linuxPid = linuxJob.pid!;
+      await fs.mkdir(path.join(fakeProcDir, String(linuxPid)), { recursive: true });
+      await fs.writeFile(path.join(fakeProcDir, String(linuxPid), "environ"), "UNRELATED=1\0", "utf8");
+
+      const darwinDir = await jobsDir();
+      const darwinPort = createShellPort({
+        shell: "/bin/sh",
+        jobsDir: darwinDir,
+        platform: "darwin",
+      });
+      const darwinJob = await darwinPort.start({
+        id: "j-early-exit-darwin",
+        command: "kill -KILL $$",
+        cwd: "/tmp",
+        chatId: "c",
+      });
+      expect(darwinJob.pid).not.toBeNull();
+      const darwinPid = darwinJob.pid!;
+
+      openSpy.mockRestore();
+
+      vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+        if (signal === 0 && (pid === linuxPid || pid === darwinPid)) return true;
+        if (signal === "SIGTERM" && (pid === -linuxPid || pid === -darwinPid)) {
+          sigtermTargets.push(pid);
+          return true;
+        }
+        return realProcessKill(pid, signal);
+      }) as typeof process.kill);
+
+      expect(await linuxPort.kill(linuxJob)).toEqual({ ok: false, reason: "mismatch" });
+      expect(await darwinPort.kill(darwinJob)).toEqual({ ok: false, reason: "unverified" });
+      expect(sigtermTargets).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe("start failures", () => {
