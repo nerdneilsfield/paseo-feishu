@@ -128,7 +128,7 @@ class HarnessPaseo implements PaseoPort {
       error: null,
     };
   }
-  async refreshAgent(): Promise<AgentSummary | null> {
+  async refreshAgent(_agentId: string): Promise<AgentSummary | null> {
     return this.agent;
   }
   async precheckAgent() {
@@ -167,6 +167,7 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
   let updatedCards: Array<{ messageId: string; card: FeishuCard }> = [];
   let sentTexts: Array<{ to: string; text: string }> = [];
   let failNextUpdateError: Error | null = null;
+  let nextUpdateGate: (() => Promise<void>) | null = null;
 
   beforeEach(() => {
     larkInstance = null;
@@ -174,6 +175,7 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
     updatedCards = [];
     sentTexts = [];
     failNextUpdateError = null;
+    nextUpdateGate = null;
 
     vi.spyOn(LarkChannel.prototype, "fetchBotIdentity" as never).mockResolvedValue({
       openId: "ou_bot",
@@ -193,6 +195,11 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
     });
     vi.spyOn(LarkChannel.prototype, "updateCard").mockImplementation(
       async (messageId: string, card: unknown) => {
+        if (nextUpdateGate) {
+          const gate = nextUpdateGate;
+          nextUpdateGate = null;
+          await gate();
+        }
         if (failNextUpdateError) {
           const err = failNextUpdateError;
           failNextUpdateError = null;
@@ -207,7 +214,7 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
     vi.restoreAllMocks();
   });
 
-  async function setupStack() {
+  async function setupStack(opts: { cardWriteTimeoutMs?: number; extraAgents?: AgentSummary[] } = {}) {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-dedup-"));
     const storePath = path.join(dir, "state.json");
     const store = createFileStore(storePath);
@@ -224,6 +231,16 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
     await store.save(initial);
 
     const paseo = new HarnessPaseo();
+    if (opts.extraAgents?.length) {
+      const extra = opts.extraAgents;
+      const origListWorkspaces = paseo.listWorkspaces.bind(paseo);
+      paseo.listWorkspaces = async () => {
+        const ws = await origListWorkspaces();
+        return [{ ...ws[0]!, agents: [paseo.agent, ...extra] }];
+      };
+      paseo.refreshAgent = async (id: string) =>
+        id === paseo.agent.id ? paseo.agent : (extra.find((a) => a.id === id) ?? null);
+    }
     const feishuChannel = createFeishuChannel({
       feishuAppId: "cli_test",
       feishuAppSecret: "sec_test",
@@ -239,6 +256,7 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
       defaultCwd: "/tmp",
       shellPollMs: 5,
       idleFlushDelayMs: 50,
+      ...(opts.cardWriteTimeoutMs !== undefined ? { cardWriteTimeoutMs: opts.cardWriteTimeoutMs } : {}),
     });
     await feishuChannel.start(session);
     if (!larkInstance) throw new Error("LarkChannel instance not captured");
@@ -487,6 +505,250 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
         behavior: "allow",
         updatedInput: { answers: { Framework: "Mocha" } },
       });
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("T19a: PATCH explicit HTTP reject preserves unclicked old button tokens and warns current button non-reusable", async () => {
+    const h = await setupStack();
+    try {
+      const qReq: PendingPermission = {
+        requestId: "req-t19a",
+        agentId: "a1",
+        kind: "question",
+        title: "Pick tool",
+        summary: "Choose one",
+        rawInput: {
+          questions: [{ question: "Tool?", header: "Tool", options: [{ label: "Vitest" }], allowOther: true }],
+        },
+        questions: [
+          {
+            question: "Tool?",
+            header: "Tool",
+            options: [{ label: "Vitest" }],
+            multiSelect: false,
+            allowOther: true,
+            allowEmpty: false,
+          },
+        ],
+        mappable: true,
+      };
+      h.paseo.pendings.set("a1", [qReq]);
+      await h.session.idle();
+      h.session.onPermissionRequested("a1", "QA", qReq);
+      await h.session.idle();
+      const cardMsgId = sentCards[0]!.messageId;
+      const oldSubmit = permBtnValue(sentCards[0]!.card, "提交自定义回答");
+      const oldOption = permBtnValue(sentCards[0]!.card, "Vitest");
+
+      failNextUpdateError = new Error("HTTP 400 card update rejected");
+      const badRes = await h.clickCard(cardMsgId, oldSubmit, { q0_txt: "   " });
+      expect(badRes).toMatchObject({ toast: { type: "warning" } });
+      await vi.waitFor(() =>
+        expect(sentTexts.some((t) => t.text.includes("卡片刷新失败"))).toBe(true),
+      );
+      expect(updatedCards).toHaveLength(0);
+
+      // 重按被点过的旧 submit 会被真实 SDK 12h dedup 静默吞掉
+      expect(await h.clickCard(cardMsgId, oldSubmit, { q0_txt: "Valid" })).toBeUndefined();
+      // 未点击的旧选项按钮仍保留有效且可穿透真实 SDK
+      const optRes = await h.clickCard(cardMsgId, oldOption);
+      expect(optRes).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(1));
+      expect(h.paseo.responds[0]?.response).toMatchObject({
+        behavior: "allow",
+        updatedInput: { answers: { Tool: "Vitest" } },
+      });
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("T19b: PATCH timeout preserves both unclicked old tokens and late-delivered new tokens", async () => {
+    const h = await setupStack({ cardWriteTimeoutMs: 40 });
+    try {
+      const qOld: PendingPermission = {
+        requestId: "req-t19b-old",
+        agentId: "a1",
+        kind: "question",
+        title: "Q1",
+        summary: "Choose Q1",
+        questions: [
+          {
+            question: "Q1?",
+            header: "Q1",
+            options: [{ label: "Vitest" }],
+            multiSelect: false,
+            allowOther: true,
+            allowEmpty: false,
+          },
+        ],
+        mappable: true,
+      };
+      h.paseo.pendings.set("a1", [qOld]);
+      await h.session.idle();
+      h.session.onPermissionRequested("a1", "QA", qOld);
+      await h.session.idle();
+      const msgId1 = sentCards[0]!.messageId;
+      const submit1 = permBtnValue(sentCards[0]!.card, "提交自定义回答");
+      const oldOpt1 = permBtnValue(sentCards[0]!.card, "Vitest");
+
+      let releaseSlowPatch1!: () => void;
+      nextUpdateGate = () => new Promise<void>((r) => void (releaseSlowPatch1 = r));
+      await h.clickCard(msgId1, submit1, { q0_txt: "   " });
+      await new Promise((r) => setTimeout(r, 70));
+      // 超时后未点击的旧按钮仍可通过真实 SDK 提交
+      const oldClickRes = await h.clickCard(msgId1, oldOpt1);
+      expect(oldClickRes).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(1));
+      releaseSlowPatch1();
+      await h.session.idle();
+
+      // 第二张卡：PATCH 超时后再晚到落地 -> 新卡片上的新 token 同样有效
+      const qNew: PendingPermission = { ...qOld, requestId: "req-t19b-new" };
+      updatedCards = [];
+      h.paseo.pendings.set("a1", [qNew]);
+      h.session.onPermissionRequested("a1", "QA", qNew);
+      await h.session.idle();
+      await vi.waitFor(() => expect(sentCards).toHaveLength(2));
+      const msgId2 = sentCards[1]!.messageId;
+      const submit2 = permBtnValue(sentCards[1]!.card, "提交自定义回答");
+
+      let releaseSlowPatch2!: () => void;
+      nextUpdateGate = () => new Promise<void>((r) => void (releaseSlowPatch2 = r));
+      await h.clickCard(msgId2, submit2, { q0_txt: "" });
+      await new Promise((r) => setTimeout(r, 70));
+      releaseSlowPatch2();
+      await vi.waitFor(() => expect(updatedCards.some((u) => u.messageId === msgId2)).toBe(true));
+      const newSubmit2 = permBtnValue(updatedCards.find((u) => u.messageId === msgId2)!.card, "提交自定义回答");
+      const newClickRes = await h.clickCard(msgId2, newSubmit2, { q0_txt: "Mocha" });
+      expect(newClickRes).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(2));
+      expect(h.paseo.responds[1]?.response).toMatchObject({
+        behavior: "allow",
+        updatedInput: { answers: { Q1: "Mocha" } },
+      });
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("T19c: pendingRotate serializes a second offline click while the first rotate PATCH is in flight", async () => {
+    const h = await setupStack();
+    try {
+      const req: PendingPermission = {
+        requestId: "req-t19c",
+        agentId: "a1",
+        kind: "tool",
+        title: "Run tests",
+        summary: "npm test",
+        actions: [
+          { id: "allow", label: "允许本次", behavior: "allow", variant: "primary", synthetic: true },
+          { id: "deny", label: "拒绝", behavior: "deny", synthetic: true },
+        ],
+        mappable: true,
+      };
+      h.paseo.pendings.set("a1", [req]);
+      await h.session.idle();
+      h.session.onPermissionRequested("a1", "Codex", req);
+      await h.session.idle();
+      const cardMsgId = sentCards[0]!.messageId;
+      const allow1 = permBtnValue(sentCards[0]!.card, "允许本次");
+      const deny1 = permBtnValue(sentCards[0]!.card, "拒绝");
+
+      // 离线后连续点击两个不同按钮：第一个触发 rotate1 并挂在 PATCH1 上；第二个写入 pendingRotate
+      h.paseo.ready = false;
+      let releasePatch1!: () => void;
+      nextUpdateGate = () => new Promise<void>((r) => void (releasePatch1 = r));
+      const click1 = await h.clickCard(cardMsgId, allow1);
+      expect(click1).toMatchObject({ toast: { type: "error" } });
+      await new Promise((r) => setTimeout(r, 10));
+      const click2 = await h.clickCard(cardMsgId, deny1);
+      expect(click2).toMatchObject({ toast: { type: "error" } });
+      expect(updatedCards).toHaveLength(0);
+
+      // 放行 PATCH1 -> pendingRotate 串行触发 PATCH2，生成最新可点 token
+      releasePatch1();
+      await vi.waitFor(() => expect(updatedCards).toHaveLength(2));
+      const allow2 = permBtnValue(updatedCards[1]!.card, "允许本次");
+      expect(allow2["t"]).not.toBe(allow1["t"]);
+
+      h.paseo.ready = true;
+      expect(await h.clickCard(cardMsgId, allow1)).toBeUndefined();
+      expect(await h.clickCard(cardMsgId, deny1)).toBeUndefined();
+      const retryRes = await h.clickCard(cardMsgId, allow2);
+      expect(retryRes).toMatchObject({ toast: { type: "loading" } });
+      await vi.waitFor(() => expect(h.paseo.responds).toHaveLength(1));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("T19d: switched-away expired card overwrites late rotate PATCH with expired finalCard", async () => {
+    const a2: AgentSummary = {
+      id: "a2",
+      title: "Other",
+      provider: "codex",
+      cwdLabel: "other",
+      status: "idle",
+      archived: false,
+      lastActivityAt: 90,
+      pendingCount: 0,
+      workspaceId: "w1",
+    };
+    const h = await setupStack({ extraAgents: [a2] });
+    try {
+      const req: PendingPermission = {
+        requestId: "req-t19d",
+        agentId: "a1",
+        kind: "question",
+        title: "Pick",
+        summary: "Pick one",
+        questions: [
+          {
+            question: "Which?",
+            header: "Which",
+            options: [{ label: "A" }],
+            multiSelect: false,
+            allowOther: true,
+            allowEmpty: false,
+          },
+        ],
+        mappable: true,
+      };
+      h.paseo.pendings.set("a1", [req]);
+      await h.session.idle();
+      h.session.onPermissionRequested("a1", "QA", req);
+      await h.session.idle();
+      const reqMsgId = sentCards[0]!.messageId;
+      const oldSubmit = permBtnValue(sentCards[0]!.card, "提交自定义回答");
+
+      // 校验失败开始换卡 PATCH，挂在 patchGate 上
+      let releasePatch!: () => void;
+      nextUpdateGate = () => new Promise<void>((r) => void (releasePatch = r));
+      await h.clickCard(reqMsgId, oldSubmit, { q0_txt: "   " });
+
+      // PATCH 在途期间切走会话到 a2：reqMsgId 被标 expired 且写入 finalCard
+      await h.session.handleText({ messageId: "m-pick", chatId: CHAT, text: "/sessions" });
+      await vi.waitFor(() => expect(sentCards).toHaveLength(2));
+      const pickerMsgId = sentCards[1]!.messageId;
+      const wsBtn = extractButtons(sentCards[1]!.card).find(
+        (b) => b.value["action"] === "select_workspace" && b.value["workspaceId"] === "w1",
+      )!.value;
+      await h.clickCard(pickerMsgId, wsBtn);
+      await vi.waitFor(() => expect(updatedCards.some((u) => u.messageId === pickerMsgId)).toBe(true));
+      const agentCard = updatedCards.find((u) => u.messageId === pickerMsgId)!.card;
+      const a2Btn = extractButtons(agentCard).find((b) => b.value["agentId"] === "a2")!.value;
+      await h.clickCard(pickerMsgId, a2Btn);
+      await vi.waitFor(() => expect(h.session.currentScope()?.agentId).toBe("a2"));
+
+      // 放行迟到换卡 PATCH：虽然迟到 PATCH 把交互卡短暂覆盖到 updatedCards，但紧接着必须补写 expired finalCard
+      releasePatch();
+      await h.session.idle();
+      const updatesForReq = updatedCards.filter((u) => u.messageId === reqMsgId);
+      expect(updatesForReq.length).toBeGreaterThanOrEqual(2);
+      expect(JSON.stringify(updatesForReq.at(-1)!.card)).toContain("已过期");
     } finally {
       await h.cleanup();
     }

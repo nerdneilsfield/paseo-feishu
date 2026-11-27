@@ -3518,7 +3518,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             q.shift();
             if (q.length === 0) delete state.persisted.queue[label.agentId];
             state.persisted.deliveries[label.messageId] = { state: "rejected", at: now() };
-            state.saveRetryPending = true;
+            if (!(await ctx.save())) state.saveRetryPending = true;
             emitSendText(ctx, currentNotifyChat, "状态写盘失败，消息未入队，请稍后重试。", [label.text], opRec?.done);
           }
         } else {

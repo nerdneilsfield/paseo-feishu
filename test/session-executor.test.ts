@@ -1,0 +1,1765 @@
+import { describe, expect, it, vi } from "vitest";
+import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
+import { createCardBuilders } from "../server/cards.js";
+import { emptyState } from "../server/contracts.js";
+import type {
+  ActiveTurnBehavior,
+  AgentSummary,
+  CardResponse,
+  FeishuCard,
+  FeishuPort,
+  IncomingCardAction,
+  IncomingText,
+  PaseoPort,
+  PendingPermission,
+  PersistedState,
+  PrecheckResult,
+  RespondPermissionResult,
+  SendOptions,
+  SendResult,
+  SessionController,
+  SessionDeps,
+  StatusSnapshot,
+  Store,
+  TimelineEvent,
+  TimelinePage,
+  WorkspaceSummary,
+} from "../server/contracts.js";
+import { createSession } from "../server/session.js";
+import { fakeShell } from "./fake-shell.js";
+
+const OWNER = "ou_owner";
+const CHAT = "chat_dm";
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function agentSummary(over: Partial<AgentSummary> & { id: string }): AgentSummary {
+  return {
+    title: `Title ${over.id}`,
+    provider: "codex",
+    cwdLabel: `dir/${over.id}`,
+    status: "idle",
+    archived: false,
+    lastActivityAt: 100,
+    pendingCount: 0,
+    workspaceId: "w1",
+    ...over,
+  };
+}
+
+function page(
+  over: Partial<TimelinePage> = {},
+  text = "",
+  turnId: string | null = "t1",
+  running = false,
+): TimelinePage {
+  return {
+    requestId: "req-tl",
+    agentId: over.agentId ?? "a1",
+    agent:
+      over.agent !== undefined
+        ? over.agent
+        : ({
+            title: "Agent A",
+            status: running ? "running" : "idle",
+            ...(running && turnId !== null ? { activeTurn: { turnId } } : {}),
+            pendingPermissions: [],
+          } as unknown as TimelinePage["agent"]),
+    direction: "tail",
+    projection: "projected",
+    epoch: over.epoch ?? "e1",
+    reset: false,
+    staleCursor: false,
+    gap: false,
+    window: { minSeq: 1, maxSeq: 10, nextSeq: 11 },
+    startCursor: { epoch: over.epoch ?? "e1", seq: 1 },
+    endCursor: { epoch: over.epoch ?? "e1", seq: 1 },
+    hasOlder: false,
+    hasNewer: false,
+    error: null,
+    entries: text
+      ? [
+          {
+            provider: "codex",
+            turnId: turnId ?? undefined,
+            timestamp: "now",
+            seqStart: 1,
+            seqEnd: 1,
+            sourceSeqRanges: [],
+            collapsed: [],
+            item: { type: "assistant_message", text },
+          },
+        ]
+      : [],
+    ...over,
+  };
+}
+
+function extractBtnToken(card: Record<string, unknown>, label: string): string {
+  const out: Array<{ label: string; t?: string }> = [];
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    const obj = node as Record<string, unknown>;
+    if (obj["tag"] === "button") {
+      const behaviors = obj["behaviors"] as Array<{ type?: string; value?: { t?: string } }> | undefined;
+      const textObj = obj["text"] as { content?: string } | undefined;
+      const t = behaviors?.find((b) => b.type === "callback")?.value?.t;
+      if (t) out.push({ label: textObj?.content ?? "", t });
+    }
+    if (obj["elements"]) walk(obj["elements"]);
+    if (obj["columns"]) walk(obj["columns"]);
+  };
+  walk((card as { body?: { elements?: unknown } }).body?.elements);
+  const found = out.find((b) => b.label === label);
+  if (!found?.t) throw new Error(`missing token for ${label}`);
+  return found.t;
+}
+
+class MemStore implements Store {
+  state: PersistedState;
+  saveCalls = 0;
+  saveBehavior: ((next: PersistedState) => boolean | Promise<boolean>) | null = null;
+
+  constructor(initial: PersistedState = emptyState()) {
+    this.state = structuredClone(initial);
+  }
+  async load(): Promise<PersistedState> {
+    return structuredClone(this.state);
+  }
+  async save(next: PersistedState): Promise<void> {
+    this.saveCalls += 1;
+    if (this.saveBehavior) {
+      const ok = await this.saveBehavior(structuredClone(next));
+      if (!ok) throw new Error("disk full (simulated save failure)");
+    }
+    this.state = structuredClone(next);
+  }
+}
+
+class ControlledPaseo implements PaseoPort {
+  private _ready = true;
+  private connListeners = new Set<(connected: boolean) => void>();
+  agents = new Map<string, AgentSummary>();
+  workspaces: WorkspaceSummary[] = [];
+  pendings = new Map<string, PendingPermission[]>();
+  listeners = new Map<string, (e: TimelineEvent) => void>();
+  readyBehavior: ((agentId: string) => Promise<void>) | null = null;
+  readCalls: Array<{ agentId: string; opts: unknown }> = [];
+  readBehavior: ((agentId: string, opts: unknown) => Promise<TimelinePage>) | null = null;
+  precheckCalls: Array<{ agentId: string; options?: SendOptions }> = [];
+  precheckBehavior: ((agentId: string, options?: SendOptions) => Promise<PrecheckResult>) | null = null;
+  sends: Array<{
+    kind: "dispatch" | "direct";
+    agentId: string;
+    text: string;
+    behavior?: ActiveTurnBehavior;
+    options?: SendOptions;
+  }> = [];
+  sendBehavior:
+    | ((
+        kind: "dispatch" | "direct",
+        agentId: string,
+        text: string,
+        behavior?: ActiveTurnBehavior,
+        options?: SendOptions,
+      ) => Promise<SendResult>)
+    | null = null;
+  sendQueue: SendResult[] = [];
+  responds: Array<{ agentId: string; requestId: string; response: AgentPermissionResponse }> = [];
+  respondBehavior:
+    | ((agentId: string, requestId: string, response: AgentPermissionResponse) => Promise<RespondPermissionResult>)
+    | null = null;
+
+  constructor(initialReady = true) {
+    this._ready = initialReady;
+  }
+
+  get ready(): boolean {
+    return this._ready;
+  }
+  set ready(next: boolean) {
+    if (this._ready === next) return;
+    this._ready = next;
+    for (const cb of [...this.connListeners]) cb(next);
+  }
+
+  isReady(): boolean {
+    return this._ready;
+  }
+  onConnectionState(listener: (connected: boolean) => void): () => void {
+    this.connListeners.add(listener);
+    listener(this._ready);
+    return () => this.connListeners.delete(listener);
+  }
+  async readStatus(): Promise<StatusSnapshot> {
+    return {
+      daemon: null,
+      daemonError: null,
+      host: {
+        hostname: "h",
+        platform: "linux",
+        cpuCount: 2,
+        loadAvg: [0, 0, 0],
+        totalMemBytes: 1,
+        freeMemBytes: 1,
+        uptimeSec: 1,
+      },
+      paseoConnected: this._ready,
+      pluginRssBytes: 1,
+    };
+  }
+  async listAgents(): Promise<AgentSummary[]> {
+    return [...this.agents.values()];
+  }
+  async listWorkspaces(): Promise<WorkspaceSummary[]> {
+    if (this.workspaces.length > 0) return this.workspaces;
+    return [
+      {
+        id: "w1",
+        name: "w1",
+        projectName: "",
+        agents: [...this.agents.values()],
+        directory: "/tmp/ws-a1",
+      },
+    ];
+  }
+  subscribeTimeline(agentId: string, handler: (event: TimelineEvent) => void) {
+    this.listeners.set(agentId, handler);
+    const ready = this.readyBehavior ? this.readyBehavior(agentId) : Promise.resolve();
+    return Object.assign(
+      () => {
+        if (this.listeners.get(agentId) === handler) this.listeners.delete(agentId);
+      },
+      { ready, subscriptionId: `sub-${agentId}`, release: async () => {} },
+    );
+  }
+  emitTimeline(agentId: string, event: TimelineEvent["event"]): void {
+    this.listeners.get(agentId)?.({ agentId, event } as TimelineEvent);
+  }
+  async readTimeline(agentId: string, opts: unknown): Promise<TimelinePage> {
+    this.readCalls.push({ agentId, opts });
+    if (this.readBehavior) return this.readBehavior(agentId, opts);
+    return page({ agentId });
+  }
+  async refreshAgent(agentId: string): Promise<AgentSummary | null> {
+    return this.agents.get(agentId) ?? null;
+  }
+  async precheckAgent(agentId: string, options?: SendOptions): Promise<PrecheckResult> {
+    this.precheckCalls.push({ agentId, ...(options ? { options } : {}) });
+    if (!this._ready) return { ok: false, reason: "not_connected" };
+    if (this.precheckBehavior) return this.precheckBehavior(agentId, options);
+    const a = this.agents.get(agentId);
+    if (!a) return { ok: false, reason: "not_found" };
+    if (a.archived) return { ok: false, reason: "archived" };
+    if (options?.abortIfPendingPermissions && (this.pendings.get(agentId)?.length ?? 0) > 0) {
+      return { ok: false, reason: "pending_permission" };
+    }
+    if (options?.requireIdle && (a.status === "running" || a.status === "initializing")) {
+      return { ok: false, reason: "busy" };
+    }
+    return { ok: true };
+  }
+  async dispatchSend(agentId: string, text: string, behavior?: ActiveTurnBehavior): Promise<SendResult> {
+    this.sends.push({ kind: "dispatch", agentId, text, behavior });
+    if (this.sendBehavior) return this.sendBehavior("dispatch", agentId, text, behavior);
+    if (!this._ready) return { ok: false, reason: "not_connected" };
+    return this.sendQueue.shift() ?? { ok: true };
+  }
+  async send(
+    agentId: string,
+    text: string,
+    behavior?: ActiveTurnBehavior,
+    options?: SendOptions,
+  ): Promise<SendResult> {
+    this.sends.push({ kind: "direct", agentId, text, behavior, ...(options ? { options } : {}) });
+    if (this.sendBehavior) return this.sendBehavior("direct", agentId, text, behavior, options);
+    if (!this._ready) return { ok: false, reason: "not_connected" };
+    return this.sendQueue.shift() ?? { ok: true };
+  }
+  async respondToPermission(
+    agentId: string,
+    requestId: string,
+    response: AgentPermissionResponse,
+  ): Promise<RespondPermissionResult> {
+    this.responds.push({ agentId, requestId, response });
+    if (this.respondBehavior) return this.respondBehavior(agentId, requestId, response);
+    const list = this.pendings.get(agentId) ?? [];
+    this.pendings.set(
+      agentId,
+      list.filter((p) => p.requestId !== requestId),
+    );
+    return { ok: true };
+  }
+  async close(): Promise<void> {}
+}
+
+class ControlledFeishu implements FeishuPort {
+  seq = 0;
+  texts: Array<{ chatId: string; text: string }> = [];
+  cards: Array<{ messageId: string; chatId: string; card: FeishuCard }> = [];
+  updates: Array<{ messageId: string; card: FeishuCard }> = [];
+  sendCardBehavior: ((chatId: string, card: FeishuCard) => Promise<string>) | null = null;
+  updateCardBehavior: ((messageId: string, card: FeishuCard) => Promise<void>) | null = null;
+
+  async sendText(chatId: string, text: string): Promise<void> {
+    this.texts.push({ chatId, text });
+  }
+  async sendCard(chatId: string, card: FeishuCard): Promise<string> {
+    if (this.sendCardBehavior) return this.sendCardBehavior(chatId, card);
+    const messageId = `msg-${++this.seq}`;
+    this.cards.push({ messageId, chatId, card });
+    return messageId;
+  }
+  async updateCard(messageId: string, card: FeishuCard): Promise<void> {
+    if (this.updateCardBehavior) return this.updateCardBehavior(messageId, card);
+    this.updates.push({ messageId, card });
+  }
+}
+
+function incoming(text: string, messageId = `m-${Math.random().toString(36).slice(2)}`): IncomingText {
+  return { messageId, chatId: CHAT, text };
+}
+
+function makeToolPerm(id = "req-1", agentId = "a1", over: Partial<PendingPermission> = {}): PendingPermission {
+  return {
+    requestId: id,
+    agentId,
+    kind: "tool",
+    title: "Run cmd",
+    summary: "npm test",
+    actions: [
+      { id: "allow", label: "允许本次", behavior: "allow", variant: "primary", synthetic: true },
+      { id: "deny", label: "拒绝", behavior: "deny", synthetic: true },
+    ],
+    mappable: true,
+    ...over,
+  };
+}
+
+function makePlanPerm(id = "req-plan", agentId = "a1"): PendingPermission {
+  return {
+    requestId: id,
+    agentId,
+    kind: "plan",
+    title: "ExitPlanMode",
+    summary: "Plan ready",
+    planText: "Step 1",
+    actions: [
+      { id: "allow", label: "Implement", behavior: "allow", variant: "primary" },
+      { id: "deny", label: "Reject", behavior: "deny" },
+    ],
+    mappable: true,
+  };
+}
+
+const stackStores = new WeakMap<SessionController, MemStore>();
+
+async function createBoundStack(opts: {
+  agentId?: string | null;
+  persisted?: PersistedState;
+  deps?: Partial<SessionDeps>;
+  agents?: AgentSummary[];
+  initialReady?: boolean;
+} = {}) {
+  const persisted = opts.persisted ?? emptyState();
+  if (opts.agentId !== null) {
+    const aid = opts.agentId ?? "a1";
+    persisted.binding = persisted.binding ?? {
+      chatId: CHAT,
+      openId: OWNER,
+      agentId: aid,
+      bindingRevision: 1,
+      pickerMessageId: "pick-0",
+      pickerRevision: 1,
+      pickerWorkspaceId: null,
+    };
+  }
+  const store = new MemStore(persisted);
+  const paseo = new ControlledPaseo(opts.initialReady ?? true);
+  for (const a of opts.agents ?? [agentSummary({ id: "a1" }), agentSummary({ id: "a2" })]) {
+    paseo.agents.set(a.id, a);
+  }
+  const feishu = new ControlledFeishu();
+  const shell = fakeShell();
+  const session = await createSession({
+    ownerOpenId: OWNER,
+    store,
+    paseo,
+    feishu,
+    cards: createCardBuilders(),
+    shell,
+    defaultCwd: "/tmp/default",
+    idleFlushDelayMs: 40,
+    advanceBusyBackoffMs: 40,
+    advancePrecheckBackoffMs: 40,
+    advanceSaveBackoffMs: 40,
+    timelineReadIntervalMs: 5,
+    cardWriteIntervalMs: 5,
+    readTimelineTimeoutMs: 60,
+    readFinalTextTimeoutMs: 60,
+    cardWriteTimeoutMs: 60,
+    pickerWriteTimeoutMs: 60,
+    observationReadyTimeoutMs: 60,
+    historyPageTimeoutMs: 60,
+    shellPollMs: 5,
+    ...opts.deps,
+  });
+  stackStores.set(session, store);
+  return { session, store, paseo, feishu, shell, sends: paseo.sends };
+}
+
+async function switchTo(
+  session: SessionController,
+  paseo: ControlledPaseo,
+  feishu: ControlledFeishu,
+  targetAgentId: string,
+  pickerMsgId?: string,
+  pickerRev?: number,
+): Promise<void> {
+  const store = stackStores.get(session);
+  if (!pickerMsgId) {
+    const before = feishu.cards.length;
+    await session.handleText(incoming("/sessions"));
+    await vi.waitFor(() => expect(feishu.cards.length).toBeGreaterThan(before));
+    const cardId = feishu.cards.at(-1)!.messageId;
+    if (store) {
+      await vi.waitFor(() => expect(store.state.binding?.pickerMessageId).toBe(cardId));
+    }
+  }
+  const updatesBefore = feishu.updates.length;
+  const latestCard = feishu.cards.at(-1)!;
+  const msgId = pickerMsgId ?? latestCard.messageId;
+  const vals: Array<Record<string, unknown>> = [];
+  const walk = (n: unknown): void => {
+    if (Array.isArray(n)) {
+      for (const x of n) walk(x);
+      return;
+    }
+    if (!n || typeof n !== "object") return;
+    const o = n as Record<string, unknown>;
+    if (o["tag"] === "button") {
+      const b = o["behaviors"] as Array<{ type?: string; value?: Record<string, unknown> }> | undefined;
+      const v = b?.find((x) => x.type === "callback")?.value;
+      if (v) vals.push(v);
+    }
+    if (o["elements"]) walk(o["elements"]);
+    if (o["columns"]) walk(o["columns"]);
+  };
+  walk(latestCard.card);
+  const workspaces = await paseo.listWorkspaces();
+  const holder = workspaces.find((w) => w.agents.some((a) => a.id === targetAgentId));
+  const actualRev = pickerRev ?? store?.state.binding?.pickerRevision ?? Number(vals[0]?.["pickerRevision"] ?? 1);
+  const wsBtn = vals.find((v) => v["action"] === "select_workspace" && v["workspaceId"] === holder?.id);
+  if (wsBtn) {
+    await session.handleCardAction({
+      messageId: msgId,
+      chatId: CHAT,
+      action: { action: "select_workspace", workspaceId: holder!.id, pickerRevision: actualRev },
+    });
+    if (store) {
+      await vi.waitFor(() => expect(store.state.binding?.pickerWorkspaceId).toBe(holder!.id));
+    } else {
+      await vi.waitFor(() => expect(feishu.updates.length).toBeGreaterThan(updatesBefore));
+    }
+  }
+  const selectRes = await session.handleCardAction({
+    messageId: msgId,
+    chatId: CHAT,
+    action: { action: "select_agent", agentId: targetAgentId, pickerRevision: actualRev },
+  });
+  expect(selectRes.toast.type).toBe("loading");
+  await vi.waitFor(() => expect(session.currentScope()?.agentId).toBe(targetAgentId));
+}
+
+describe("session executor acceptance T01-T30 & V4", () => {
+  it("T01: dispatchSend returning unknown deletes inFlight, never retries m1, marks view unknown, and sends m2 once ready", async () => {
+    const s = await createBoundStack();
+    s.paseo.readBehavior = async () => page({}, "run", "t0", true);
+    await s.session.idle();
+
+    await s.session.handleText(incoming("m1-text", "m1"));
+    await s.session.handleText(incoming("m2-text", "m2"));
+    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["m1-text", "m2-text"]);
+
+    s.paseo.readBehavior = async () => page({});
+    s.paseo.sendBehavior = async () => ({ ok: false, reason: "unknown" });
+    s.session.onTurnEnded("a1", "A1", "t0", { kind: "completed" });
+    await vi.waitFor(() =>
+      expect(s.feishu.texts.some((t) => t.text.includes("未自动重发"))).toBe(true),
+    );
+    expect(s.store.state.inFlight["a1"]).toBeUndefined();
+    expect(s.sends.filter((x) => x.text === "m1-text")).toHaveLength(1);
+
+    // 之后恢复正常返回时，仅发送 m2-text，绝不重发 m1-text
+    s.paseo.sendBehavior = async () => ({ ok: true });
+    await vi.waitFor(() => expect(s.sends.some((x) => x.text === "m2-text")).toBe(true));
+    await s.session.idle();
+    expect(s.sends.map((x) => x.text)).toEqual(["m1-text", "m2-text"]);
+    await s.session.close();
+  });
+
+  it("T02: in-flight dispatchSend(m1) receives hookTurnStarted(t1) -> hookTurnEnded(t1), seals in step, and doneSend(m1, ok) advances m2", async () => {
+    const s = await createBoundStack();
+    s.paseo.readBehavior = async () => page({}, "init", "t0", true);
+    await s.session.idle();
+
+    await s.session.handleText(incoming("m1", "id-1"));
+    await s.session.handleText(incoming("m2", "id-2"));
+
+    const m1Gate = deferred<SendResult>();
+    s.paseo.readBehavior = async () => page({});
+    s.paseo.sendBehavior = async (_kind, _aid, text) => {
+      if (text === "m1") return m1Gate.promise;
+      return { ok: true };
+    };
+
+    s.session.onTurnEnded("a1", "A1", "t0", { kind: "completed" });
+    await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toEqual(["m1"]));
+
+    // dispatchSend(m1) 在途期间到达 t1 开始与结束：当步封口 t1
+    s.session.onTurnStarted("a1", "A1", "t1");
+    s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+
+    // m1 结束回来：写槽释槽当步立即推 m2
+    m1Gate.resolve({ ok: true });
+    await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toEqual(["m1", "m2"]));
+    await s.session.close();
+  });
+
+  it("T03-T04: archived clears queued m2 leaving inFlight m1; doneSend ok vs rejected settle accurately", async () => {
+    // T03: ok -> accepted & possible unarchive warning
+    const s1 = await createBoundStack();
+    s1.paseo.readBehavior = async () => page({}, "r", "t0", true);
+    await s1.session.idle();
+    await s1.session.handleText(incoming("m1", "id-1"));
+    await s1.session.handleText(incoming("m2", "id-2"));
+    const gateOk = deferred<SendResult>();
+    s1.paseo.readBehavior = async () => page({});
+    s1.paseo.sendBehavior = async () => gateOk.promise;
+    s1.session.onTurnEnded("a1", "A1", "t0", { kind: "completed" });
+    await vi.waitFor(() => expect(s1.sends).toHaveLength(1));
+
+    s1.session.onAgentArchived("a1", "A1");
+    await vi.waitFor(() =>
+      expect(s1.feishu.texts.some((t) => t.text.includes("有 1 条消息在归档前已开始发送"))).toBe(true),
+    );
+    expect(s1.store.state.queue["a1"]).toBeUndefined();
+    expect(s1.store.state.inFlight["a1"]?.text).toBe("m1");
+
+    gateOk.resolve({ ok: true });
+    await s1.session.idle();
+    expect(s1.store.state.inFlight["a1"]).toBeUndefined();
+    expect(s1.feishu.texts.some((t) => t.text.includes("可能已自动取消归档"))).toBe(true);
+    await s1.session.close();
+
+    // T04: rejected -> deleted cleanly & honest unsent message
+    const s2 = await createBoundStack();
+    s2.paseo.readBehavior = async () => page({}, "r", "t0", true);
+    await s2.session.idle();
+    await s2.session.handleText(incoming("m1", "id-1"));
+    await s2.session.handleText(incoming("m2", "id-2"));
+    const gateRej = deferred<SendResult>();
+    s2.paseo.readBehavior = async () => page({});
+    s2.paseo.sendBehavior = async () => gateRej.promise;
+    s2.session.onTurnEnded("a1", "A1", "t0", { kind: "completed" });
+    await vi.waitFor(() => expect(s2.sends).toHaveLength(1));
+
+    s2.session.onAgentArchived("a1", "A1");
+    await vi.waitFor(() => expect(s2.feishu.texts.some((t) => t.text.includes("m2"))).toBe(true));
+
+    gateRej.resolve({ ok: false, reason: "rejected" });
+    await s2.session.idle();
+    expect(s2.store.state.inFlight["a1"]).toBeUndefined();
+    expect(s2.feishu.texts.some((t) => t.text.includes("被 Paseo 拒绝") && t.text.includes("未发送"))).toBe(true);
+    await s2.session.close();
+  });
+
+  it("T05-T06: respondPermission mismatch hook writes resolved_elsewhere; unconfirmed writes neutral card", async () => {
+    const s = await createBoundStack();
+    await s.session.idle();
+
+    // T05
+    const r5 = makeToolPerm("req-t05", "a1");
+    s.paseo.pendings.set("a1", [r5]);
+    s.session.onPermissionRequested("a1", "A1", r5);
+    await s.session.idle();
+    const msg5 = s.feishu.cards.at(-1)!;
+    const allow5 = extractBtnToken(msg5.card, "允许本次");
+    const gate5 = deferred<RespondPermissionResult>();
+    s.paseo.respondBehavior = async () => gate5.promise;
+    await s.session.handleCardAction({
+      messageId: msg5.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allow5 },
+    });
+    await vi.waitFor(() => expect(s.paseo.responds).toHaveLength(1));
+
+    s.paseo.pendings.set("a1", []);
+    s.session.onPermissionResolved("a1", "A1", "req-t05", { behavior: "deny" });
+    gate5.resolve({ ok: false, reason: "failed" }); // simulate local timeout
+    await s.session.idle();
+    expect(s.store.state.decidedPermissions["req-t05"]?.decision).toBe("resolved_elsewhere");
+    expect(JSON.stringify(s.feishu.updates.at(-1)!.card)).toContain("已在 Paseo 处理");
+
+    // T06
+    const r6 = makeToolPerm("req-t06", "a1");
+    s.paseo.pendings.set("a1", [r6]);
+    s.session.onPermissionRequested("a1", "A1", r6);
+    await s.session.idle();
+    const msg6 = s.feishu.cards.at(-1)!;
+    const allow6 = extractBtnToken(msg6.card, "允许本次");
+    s.paseo.pendings.set("a1", []);
+    s.paseo.respondBehavior = async () => ({ ok: false, reason: "unconfirmed" });
+    await s.session.handleCardAction({
+      messageId: msg6.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allow6 },
+    });
+    await s.session.idle();
+    expect(s.store.state.decidedPermissions["req-t06"]?.decision).toBe("unconfirmed");
+    const card6Json = JSON.stringify(s.feishu.updates.at(-1)!.card);
+    expect(card6Json).toContain("Paseo · 已处理");
+    expect(card6Json).toContain("请求已处理，结果待核对");
+    await s.session.close();
+  });
+
+  it("T07: op2 retry stays isolated under activeOpId when prior op1 failed and during op2 external/stale clicks", async () => {
+    const s = await createBoundStack();
+    await s.session.idle();
+    const r = makeToolPerm("req-t07", "a1");
+    s.paseo.pendings.set("a1", [r]);
+    s.session.onPermissionRequested("a1", "A1", r);
+    await s.session.idle();
+    const cardMsg = s.feishu.cards.at(-1)!;
+    const allow1 = extractBtnToken(cardMsg.card, "允许本次");
+
+    // op1 fails -> card rotates to fresh allow2
+    s.paseo.respondBehavior = async () => ({ ok: false, reason: "failed" });
+    await s.session.handleCardAction({
+      messageId: cardMsg.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allow1 },
+    });
+    await s.session.idle();
+    const allow2 = extractBtnToken(s.feishu.updates.at(-1)!.card, "允许本次");
+    const deny2 = extractBtnToken(s.feishu.updates.at(-1)!.card, "拒绝");
+
+    // Start retry op2 gated -> duplicate clicks and matching ambiguous resolved hooks must not reset activeOpId === op2
+    const gate2 = deferred<RespondPermissionResult>();
+    s.paseo.respondBehavior = async () => gate2.promise;
+    await s.session.handleCardAction({
+      messageId: cardMsg.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allow2 },
+    });
+    await vi.waitFor(() => expect(s.paseo.responds).toHaveLength(2));
+
+    const oppositeClick = await s.session.handleCardAction({
+      messageId: cardMsg.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: deny2 },
+    });
+    expect(oppositeClick.toast.content).toContain("处理");
+
+    // Ambiguous resolved hook without full resolution stays waiting on op2's directed reply
+    s.session.onPermissionResolved("a1", "A1", "req-t07");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(s.store.state.decidedPermissions["req-t07"]).toBeUndefined();
+
+    s.paseo.pendings.set("a1", []);
+    gate2.resolve({ ok: true });
+    await s.session.idle();
+    expect(s.store.state.decidedPermissions["req-t07"]?.decision).toBe("allow");
+    expect(s.paseo.responds).toHaveLength(2);
+    await s.session.close();
+  });
+
+  it("T08-T10: followUpWait ignores stale turns, survives disconnect until reconnect ready, and appends new queue items in FIFO order", async () => {
+    const s = await createBoundStack({ deps: { idleFlushDelayMs: 60 } });
+    await s.session.idle();
+    // Pre-mark an earlier turn ended/notified
+    s.session.onTurnStarted("a1", "A1", "t-old");
+    s.session.onTurnEnded("a1", "A1", "t-old", { kind: "completed" });
+    await s.session.idle();
+
+    const plan = makePlanPerm("req-t08", "a1");
+    s.paseo.pendings.set("a1", [plan]);
+    s.session.onPermissionRequested("a1", "A1", plan);
+    await s.session.idle();
+    const cardMsg = s.feishu.cards.at(-1)!;
+    const allowTok = extractBtnToken(cardMsg.card, "Implement");
+
+    await s.session.handleText(incoming("m1", "q1"));
+    await s.session.handleText(incoming("m2", "q2"));
+
+    // Approve plan -> arms followUpWait
+    await s.session.handleCardAction({
+      messageId: cardMsg.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: allowTok },
+    });
+    await vi.waitFor(() => expect(s.paseo.responds).toHaveLength(1));
+
+    // T08: stale duplicate hookTurnEnded & stale hookTurnStarted(t-old) must NOT clear followUpWait
+    s.session.onTurnEnded("a1", "A1", "t-old", { kind: "completed" });
+    s.session.onTurnStarted("a1", "A1", "t-old");
+    expect(s.sends).toHaveLength(0);
+
+    // T10: new queue message during followUpWait appends at tail [m1, m2, m3]
+    await s.session.handleText(incoming("m3", "q3"));
+    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["m1", "m2", "m3"]);
+    expect(s.sends).toHaveLength(0);
+
+    // T09: disconnect while followUpWaitDue expires -> holds until reconnect snapshot ready
+    s.paseo.ready = false;
+    await new Promise((r) => setTimeout(r, 90)); // wait past 60ms idleFlushDelayMs while offline
+    expect(s.sends).toHaveLength(0);
+
+    // Reconnect while m1 triggers a running turn so we verify strict m1 -> m2 -> m3 FIFO order
+    s.paseo.sendBehavior = async () => {
+      s.paseo.readBehavior = async () => page({}, "running m1", "t-next", true);
+      s.session.onTurnStarted("a1", "A1", "t-next");
+      return { ok: true };
+    };
+    s.paseo.ready = true;
+    await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toEqual(["m1"]));
+    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["m2", "m3"]);
+    await s.session.close();
+  });
+
+  it("T11-T12: snapshot skips overwriting in_flight request; A->B->A reuses RequestRecord and overwrites expired switched card", async () => {
+    const s = await createBoundStack();
+    const rawR1 = {
+      id: "req-t11",
+      provider: "codex",
+      kind: "tool",
+      name: "exec",
+      title: "Run",
+      description: "ls",
+      actions: [
+        { id: "allow", label: "允许本次", behavior: "allow" },
+        { id: "deny", label: "拒绝", behavior: "deny" },
+      ],
+    };
+    const snapR1 = () =>
+      page({ agent: { title: "A1", status: "idle", pendingPermissions: [rawR1] } as unknown as TimelinePage["agent"] });
+    s.paseo.readBehavior = async () => snapR1();
+    await s.session.idle();
+
+    const r1Card = s.feishu.cards.find((c) => JSON.stringify(c.card).includes("允许本次"))!;
+    const tok1 = extractBtnToken(r1Card.card, "允许本次");
+
+    // T11: put req-t11 into in_flight, then trigger snapshot still containing req-t11 -> must not overwrite or duplicate card
+    const gate = deferred<RespondPermissionResult>();
+    s.paseo.respondBehavior = async () => gate.promise;
+    const cardsBeforeSnap = s.feishu.cards.length;
+    await s.session.handleCardAction({
+      messageId: r1Card.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: tok1 },
+    });
+    await vi.waitFor(() => expect(s.paseo.responds).toHaveLength(1));
+
+    s.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "hi" } });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(s.feishu.cards).toHaveLength(cardsBeforeSnap);
+
+    // Resolve T11
+    s.paseo.pendings.set("a1", []);
+    s.paseo.readBehavior = async () => page({});
+    gate.resolve({ ok: true });
+    await s.session.idle();
+    expect(s.store.state.decidedPermissions["req-t11"]?.decision).toBe("allow");
+
+    // T12: open r2 on A -> switch A->B (expires old card) -> switch B->A (re-issues fresh card with new token)
+    const rawR2 = { ...rawR1, id: "req-t12" };
+    s.paseo.pendings.set("a1", [makeToolPerm("req-t12", "a1")]);
+    const snapR2 = () =>
+      page({ agent: { title: "A1", status: "idle", pendingPermissions: [rawR2] } as unknown as TimelinePage["agent"] });
+    s.paseo.readBehavior = async () => snapR2();
+    s.session.onPermissionRequested("a1", "A1", makeToolPerm("req-t12", "a1"));
+    await s.session.idle();
+    const oldCardMsg = s.feishu.cards.at(-1)!;
+    const oldTok = extractBtnToken(oldCardMsg.card, "允许本次");
+
+    // Switch A -> B
+    s.paseo.readBehavior = async (id) => (id === "a1" ? snapR2() : page({ agentId: id }));
+    await switchTo(s.session, s.paseo, s.feishu, "a2");
+    expect(
+      s.feishu.updates.some(
+        (u) => u.messageId === oldCardMsg.messageId && JSON.stringify(u.card).includes("Paseo · 请求已过期"),
+      ),
+    ).toBe(true);
+
+    // Switch B -> A: backfills new clickable card for same RequestRecord
+    const cardsBeforeBack = s.feishu.cards.length;
+    await switchTo(s.session, s.paseo, s.feishu, "a1");
+    await vi.waitFor(() =>
+      expect(s.feishu.cards.slice(cardsBeforeBack).some((c) => JSON.stringify(c.card).includes("允许本次"))).toBe(true),
+    );
+    const newCardMsg = s.feishu.cards.slice(cardsBeforeBack).find((c) => JSON.stringify(c.card).includes("允许本次"))!;
+    expect(newCardMsg.messageId).not.toBe(oldCardMsg.messageId);
+    const newTok = extractBtnToken(newCardMsg.card, "允许本次");
+    expect(newTok).not.toBe(oldTok);
+
+    s.paseo.respondBehavior = null;
+    await s.session.handleCardAction({
+      messageId: newCardMsg.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: newTok },
+    });
+    await s.session.idle();
+    expect(s.store.state.decidedPermissions["req-t12"]?.decision).toBe("allow");
+    await s.session.close();
+  });
+
+  it("T13: hookArchived drops late timelineEvent(turn_started) & hookTurnStarted during active turn without marking busy", async () => {
+    const s = await createBoundStack();
+    s.paseo.readBehavior = async () => page({}, "working", "t1", true);
+    await s.session.idle();
+
+    s.session.onAgentArchived("a1", "A1");
+    await s.session.idle();
+
+    // Late stream & hook turn_started must be discarded
+    s.paseo.emitTimeline("a1", { type: "turn_started", provider: "codex", turnId: "t-late" });
+    s.session.onTurnStarted("a1", "A1", "t-late");
+    await s.session.idle();
+
+    // Queue-mode text must be rejected as archived, never queued
+    await s.session.handleText(incoming("after-arch", "m-arch"));
+    expect(s.sends).toHaveLength(0);
+    expect(s.store.state.queue["a1"]).toBeUndefined();
+    expect(s.feishu.texts.at(-1)?.text).toContain("已归档");
+    await s.session.close();
+  });
+
+  it("T14-T15: hookPermissionResolved during switching settles A's request immediately; failed verifySwitch save rolls back binding", async () => {
+    const s = await createBoundStack();
+    await s.session.idle();
+
+    const r = makeToolPerm("req-t14", "a1");
+    s.paseo.pendings.set("a1", [r]);
+    s.session.onPermissionRequested("a1", "A1", r);
+    await s.session.idle();
+
+    await s.session.handleText(incoming("/sessions"));
+    await s.session.idle();
+    const pick = s.feishu.cards.at(-1)!;
+    const pickerRev1 = s.store.state.binding!.pickerRevision;
+    await s.session.handleCardAction({
+      messageId: pick.messageId,
+      chatId: CHAT,
+      action: { action: "select_workspace", workspaceId: "w1", pickerRevision: pickerRev1 },
+    });
+    await s.session.idle();
+
+    // Hold verifySwitch in flight
+    const origRefresh = s.paseo.refreshAgent.bind(s.paseo);
+    const verifyGate = deferred<AgentSummary | null>();
+    s.paseo.refreshAgent = async () => verifyGate.promise;
+    await s.session.handleCardAction({
+      messageId: pick.messageId,
+      chatId: CHAT,
+      action: { action: "select_agent", agentId: "a2", pickerRevision: pickerRev1 },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // T14: resolve A's permission during switching -> settles immediately
+    s.paseo.pendings.set("a1", []);
+    s.session.onPermissionResolved("a1", "A1", "req-t14", { behavior: "allow" });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(s.store.state.decidedPermissions["req-t14"]?.decision).toBe("resolved_elsewhere");
+
+    // Fail switch to null/missing -> A remains intact
+    s.paseo.refreshAgent = origRefresh;
+    verifyGate.resolve(null);
+    await s.session.idle();
+    expect(s.session.currentScope()?.agentId).toBe("a1");
+
+    // T15: verifySwitch passes agent refresh, but store.save fails -> binding rolls back to A
+    await s.session.handleText(incoming("/sessions"));
+    await s.session.idle();
+    const pick2 = s.feishu.cards.at(-1)!;
+    const pickerRev2 = s.store.state.binding!.pickerRevision;
+    await s.session.handleCardAction({
+      messageId: pick2.messageId,
+      chatId: CHAT,
+      action: { action: "select_workspace", workspaceId: "w1", pickerRevision: pickerRev2 },
+    });
+    await s.session.idle();
+    s.store.saveBehavior = (next) => next.binding?.agentId !== "a2";
+    await s.session.handleCardAction({
+      messageId: pick2.messageId,
+      chatId: CHAT,
+      action: { action: "select_agent", agentId: "a2", pickerRevision: pickerRev2 },
+    });
+    await s.session.idle();
+    expect(s.session.currentScope()?.agentId).toBe("a1");
+    expect(s.store.state.binding?.agentId).toBe("a1");
+    expect(s.feishu.texts.at(-1)?.text).toContain("状态写盘失败");
+    await s.session.close();
+  });
+
+  it("T16: tool approval advances immediately without idleFlushDelayMs; plan wait precheck keeps requireIdle + abortIfPendingPermissions", async () => {
+    // Use long idleFlushDelayMs (600ms) so immediate tool advance stands out vs plan followUpWait
+    const s = await createBoundStack({ deps: { idleFlushDelayMs: 600, advanceBusyBackoffMs: 20 } });
+    await s.session.idle();
+
+    const tool = makeToolPerm("req-t16-tool", "a1");
+    s.paseo.pendings.set("a1", [tool]);
+    s.session.onPermissionRequested("a1", "A1", tool);
+    await s.session.idle();
+    const card1 = s.feishu.cards.at(-1)!;
+    await s.session.handleText(incoming("after-tool", "m-tool"));
+
+    const tStart = Date.now();
+    await s.session.handleCardAction({
+      messageId: card1.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: extractBtnToken(card1.card, "允许本次") },
+    });
+    await s.session.idle();
+    expect(Date.now() - tStart).toBeLessThan(350);
+    expect(s.sends.map((x) => x.text)).toEqual(["after-tool"]);
+    s.session.onTurnEnded("a1", "A1", "t-tool-done", { kind: "completed" });
+    await s.session.idle();
+
+    // Now test plan -> on retry precheck after followUpWaitDue, precheckAgent MUST still receive requireIdle + abortIfPendingPermissions
+    const plan = makePlanPerm("req-t16-plan", "a1");
+    s.paseo.pendings.set("a1", [plan]);
+    s.session.onPermissionRequested("a1", "A1", plan);
+    await s.session.idle();
+    const card2 = s.feishu.cards.at(-1)!;
+    await s.session.handleText(incoming("after-plan", "m-plan"));
+
+    let prechecks = 0;
+    s.paseo.precheckBehavior = async (_aid, opts) => {
+      prechecks += 1;
+      expect(opts).toMatchObject({ requireIdle: true, abortIfPendingPermissions: true });
+      return prechecks === 1 ? { ok: false, reason: "pending_permission" } : { ok: true };
+    };
+    await s.session.handleCardAction({
+      messageId: card2.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: extractBtnToken(card2.card, "Implement") },
+    });
+    await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toContain("after-plan"), { timeout: 2_000 });
+    expect(prechecks).toBeGreaterThanOrEqual(2);
+    await s.session.close();
+  });
+
+  it("T17-T18: startup gate preserves [m1, 'hi'] and drops legacy inFlight with notice; inFlight save false rolls back to queue[0]", async () => {
+    // T17
+    const init = emptyState();
+    init.binding = {
+      chatId: CHAT,
+      openId: OWNER,
+      agentId: "a1",
+      bindingRevision: 1,
+      pickerMessageId: "p1",
+      pickerRevision: 1,
+      pickerWorkspaceId: null,
+    };
+    init.queue["a1"] = [{ id: "id-m1", text: "m1", behavior: "steer", at: 10 }];
+    init.inFlight["a1"] = { id: "id-m0", text: "legacy-m0", behavior: "steer", at: 5 };
+
+    const readGate = deferred<TimelinePage>();
+    const s1 = await createBoundStack({ persisted: init });
+    await s1.session.idle();
+    expect(s1.store.state.inFlight["a1"]).toBeUndefined();
+    expect(s1.feishu.texts.some((t) => t.text.includes("legacy-m0") && t.text.includes("可能已发出"))).toBe(true);
+    expect(s1.sends.map((x) => x.text)).toEqual(["m1"]);
+    await s1.session.close();
+
+    // Test T17 ordering explicitly when initial readTimeline is gated at startup (early text during view==="unknown" joins [m1, "hi"] after startup drops m0)
+    const store17 = new MemStore(init);
+    const paseo17 = new ControlledPaseo(true);
+    paseo17.agents.set("a1", agentSummary({ id: "a1" }));
+    paseo17.readBehavior = async () => readGate.promise;
+    const feishu17 = new ControlledFeishu();
+    const sess17 = await createSession({
+      ownerOpenId: OWNER,
+      store: store17,
+      paseo: paseo17,
+      feishu: feishu17,
+      cards: createCardBuilders(),
+      shell: fakeShell(),
+      defaultCwd: "/tmp",
+      timelineReadIntervalMs: 5,
+    });
+    await sess17.handleText(incoming("hi", "id-hi"));
+    expect(paseo17.sends).toHaveLength(0);
+    expect(store17.state.inFlight["a1"]).toBeUndefined();
+    expect(store17.state.queue["a1"]?.map((q) => q.text)).toEqual(["m1", "hi"]);
+    expect(feishu17.texts.some((t) => t.text.includes("legacy-m0") && t.text.includes("未重发"))).toBe(true);
+
+    readGate.resolve(page({}));
+    await vi.waitFor(() => expect(paseo17.sends.map((x) => x.text)).toContain("m1"));
+    await sess17.close();
+
+    // T18: donePrecheck(ok) save(inFlight) === false -> m1 stays queue[0], no dispatchSend, wakes via advanceRetryDue
+    const s18 = await createBoundStack({ deps: { advanceSaveBackoffMs: 120 } });
+    s18.paseo.readBehavior = async () => page({}, "r", "t0", true);
+    await s18.session.idle();
+    await s18.session.handleText(incoming("m1-savefail", "id-18"));
+    let failedOnce = false;
+    s18.store.saveBehavior = (next) => {
+      if (!failedOnce && Object.keys(next.inFlight).length > 0) {
+        failedOnce = true;
+        return false;
+      }
+      return true;
+    };
+    s18.paseo.readBehavior = async () => page({});
+    s18.session.onTurnEnded("a1", "A1", "t0", { kind: "completed" });
+    await vi.waitFor(() => expect(failedOnce).toBe(true), { interval: 5 });
+    await vi.waitFor(() => expect(s18.feishu.texts.some((t) => t.text.includes("状态写盘失败"))).toBe(true), { interval: 5 });
+    expect(s18.sends).toHaveLength(0);
+    expect(s18.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["m1-savefail"]);
+
+    await vi.waitFor(() => expect(s18.sends.map((x) => x.text)).toEqual(["m1-savefail"]));
+    await s18.session.close();
+  });
+
+  it("T20: slow in-flight turn card update gets finalized cleanly with a single completion reminder", async () => {
+    const s = await createBoundStack({ deps: { cardWriteTimeoutMs: 400 } });
+    s.paseo.readBehavior = async () => page({}, "first", "t1", true);
+    await s.session.idle();
+    expect(s.feishu.cards).toHaveLength(1);
+
+    const slowUpdate = deferred<void>();
+    s.feishu.updateCardBehavior = async (id, card) => {
+      s.feishu.updates.push({ messageId: id, card });
+      if (JSON.stringify(card).includes("step2")) {
+        await slowUpdate.promise;
+      }
+    };
+
+    s.paseo.readBehavior = async () => page({}, "step2", "t1", true);
+    s.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "step2" } });
+    await vi.waitFor(() => expect(s.feishu.updates).toHaveLength(1));
+
+    // Turn ends while update is slow
+    s.paseo.readBehavior = async () => page({}, "final-answer", "t1", false);
+    s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.feishu.texts.filter((t) => t.text.includes("已完成"))).toHaveLength(0);
+
+    slowUpdate.resolve();
+    await s.session.idle();
+    expect(JSON.stringify(s.feishu.updates.at(-1)!.card)).toContain("final-answer");
+    expect(s.feishu.texts.filter((t) => t.text.includes("已完成"))).toHaveLength(1);
+    await s.session.close();
+  });
+
+  it("T21-T22: /shell finished job deduplicates across poll/restart; close() settles queued text & pending card actions", async () => {
+    // T21
+    const s = await createBoundStack();
+    await s.session.idle();
+    s.shell.exit = { code: 0, output: "done-out" };
+    await s.session.handleText(incoming("/shell echo hi", "sh1"));
+    await vi.waitFor(() => expect(s.store.state.shellJobs.at(-1)?.notified).toBe(true));
+    const sReopen = await createBoundStack({ persisted: s.store.state });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sReopen.feishu.cards).toHaveLength(0);
+    await sReopen.session.close();
+    await s.session.close();
+
+    // T22: close() settles queued handleText & unresponded handleCardAction promises with 服务已关闭
+    const sClose = await createBoundStack();
+    await sClose.session.idle();
+    const saveGate = deferred<boolean>();
+    let stepStarted = false;
+    sClose.store.saveBehavior = async () => {
+      stepStarted = true;
+      return saveGate.promise;
+    };
+    const pTextRunning = sClose.session.handleText(incoming("/behavior steer", "c-hold"));
+    await vi.waitFor(() => expect(stepStarted).toBe(true));
+
+    // Queue a second text & card action behind the hung save() step
+    const pTextQueued = sClose.session.handleText(incoming("queued-during-close", "c-q"));
+    const pCardQueued: Promise<CardResponse> = sClose.session.handleCardAction({
+      messageId: "m-x",
+      chatId: CHAT,
+      action: { action: "navigate", destination: "sessions" },
+    });
+
+    const closing = sClose.session.close();
+    saveGate.resolve(true);
+    await closing;
+
+    await pTextRunning;
+    await pTextQueued;
+    expect(await pCardQueued).toEqual({ toast: { type: "error", content: "服务已关闭" } });
+  });
+
+  it("T23: /shell dangerous confirm locks creation-time cwd across session switch", async () => {
+    const s = await createBoundStack();
+    s.paseo.workspaces = [
+      { id: "w1", name: "ws-A", projectName: "", agents: [agentSummary({ id: "a1" })], directory: "/tmp/cwd-A" },
+      { id: "w2", name: "ws-B", projectName: "", agents: [agentSummary({ id: "a2" })], directory: "/tmp/cwd-B" },
+    ];
+    await s.session.idle();
+
+    await s.session.handleText(incoming("/shell rm -rf tmp", "sh-risk"));
+    const confirmId = s.store.state.shellPending!.id;
+    expect(s.store.state.shellPending!.cwd).toBe("/tmp/cwd-A");
+
+    await switchTo(s.session, s.paseo, s.feishu, "a2");
+    expect(s.session.currentScope()?.agentId).toBe("a2");
+
+    await s.session.handleCardAction({
+      messageId: "c-sh",
+      chatId: CHAT,
+      action: { action: "shell_confirm", id: confirmId },
+    });
+    await vi.waitFor(() => expect(s.shell.started).toHaveLength(1));
+    expect(s.shell.started[0]!.cwd).toBe("/tmp/cwd-A");
+    await s.session.close();
+  });
+
+  it("T24: save() false rolls back queue & /queue clear without lying; doneSend(ok) delete-inFlight save failure warns disk & heals later", async () => {
+    const s = await createBoundStack();
+    s.paseo.readBehavior = async () => page({}, "busy", "t1", true);
+    await s.session.idle();
+
+    // 1. enqueue save failure -> rollback + error toast/text
+    s.store.saveBehavior = () => false;
+    await s.session.handleText(incoming("fail-q", "m-f1"));
+    expect(s.store.state.queue["a1"]).toBeUndefined();
+    expect(s.store.state.deliveries["m-f1"]).toBeUndefined();
+    expect(s.feishu.texts.at(-1)?.text).toContain("状态写盘失败");
+
+    // 2. enqueue succeeds, /queue clear fails -> queue preserved + error text
+    s.store.saveBehavior = null;
+    await s.session.handleText(incoming("keep-me", "m-ok"));
+    s.store.saveBehavior = () => false;
+    await s.session.handleText(incoming("/queue clear", "m-clr"));
+    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["keep-me"]);
+    expect(s.feishu.texts.at(-1)?.text).toContain("状态写盘失败");
+
+    // 3. doneSend(ok) deleting inFlight encounters save() === false -> warns check disk & heals on next save
+    s.store.saveBehavior = (next) => {
+      // allow writing inFlight, fail deleting inFlight after send(ok)
+      if (Object.keys(next.inFlight).length === 0 && next.queue["a1"] === undefined) {
+        return false;
+      }
+      return true;
+    };
+    s.paseo.readBehavior = async () => page({});
+    s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await vi.waitFor(() =>
+      expect(s.feishu.texts.some((t) => t.text.includes("状态写盘失败，请检查磁盘"))).toBe(true),
+    );
+    expect(s.store.state.inFlight["a1"]).toBeDefined(); // on disk until healed
+
+    // Heal via a routine save (next event / command)
+    s.store.saveBehavior = null;
+    await s.session.handleText(incoming("/queue", "m-heal"));
+    expect(s.store.state.inFlight["a1"]).toBeUndefined();
+    await s.session.close();
+  });
+
+  it("T25: precheck failure never writes inFlight across crash restart; busy backoff holds until advanceRetryDue even after idle snapshot", async () => {
+    const s = await createBoundStack({ deps: { advanceBusyBackoffMs: 120, advancePrecheckBackoffMs: 120 } });
+    s.paseo.readBehavior = async () => page({}, "r", "t0", true);
+    await s.session.idle();
+    await s.session.handleText(incoming("important-m", "id-imp"));
+
+    s.paseo.precheckBehavior = async () => ({ ok: false, reason: "precheck_failed" });
+    s.paseo.readBehavior = async () => page({});
+    s.session.onTurnEnded("a1", "A1", "t0", { kind: "completed" });
+    await vi.waitFor(() => expect(s.paseo.precheckCalls).toHaveLength(1));
+    // Message never entered inFlight even if save fails after crash
+    expect(s.store.state.inFlight["a1"]).toBeUndefined();
+    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["important-m"]);
+    await s.session.close();
+
+    // Restart with new stack -> important-m intact and sent once ready
+    const s2 = await createBoundStack({
+      persisted: s.store.state,
+      deps: { advanceBusyBackoffMs: 120 },
+    });
+    // Simulate first precheck returns busy, then clears
+    let pre = 0;
+    s2.paseo.precheckBehavior = async () => (++pre === 1 ? { ok: false, reason: "busy" } : { ok: true });
+    await vi.waitFor(() => expect(pre).toBe(1));
+
+    // Even if idle snapshot arrives 20ms later, backoff holds until 120ms advanceRetryDue fires
+    s2.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "idle-ping" } });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(s2.sends).toHaveLength(0);
+
+    await vi.waitFor(() => expect(s2.sends.map((x) => x.text)).toEqual(["important-m"]));
+    await s2.session.close();
+  });
+
+  it("T26: idle queue directSend busy/pending_permission unshifts+accepted before save, rolls back on save fail, and arms backoff on success", async () => {
+    const s = await createBoundStack({ deps: { advanceBusyBackoffMs: 100 } });
+    await s.session.idle();
+
+    // Case 1: busy + save fails -> rollback queue & mark delivery rejected
+    s.paseo.sendBehavior = async () => ({ ok: false, reason: "busy" });
+    s.store.saveBehavior = (next) => (next.queue["a1"]?.length ?? 0) === 0;
+    await s.session.handleText(incoming("race-fail", "m-race1"));
+    expect(s.store.state.queue["a1"]).toBeUndefined();
+    expect(s.store.state.deliveries["m-race1"]?.state).toBe("rejected");
+    expect(s.feishu.texts.at(-1)?.text).toContain("状态写盘失败");
+
+    // Case 2: pending_permission + save succeeds -> unshifted at queue[0], accepted, arms 100ms backoff
+    await s.session.idle();
+    s.store.saveBehavior = null;
+    s.paseo.sendBehavior = async () => ({ ok: false, reason: "pending_permission" });
+    await s.session.handleText(incoming("race-ok", "m-race2"));
+    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["race-ok"]);
+    expect(s.store.state.deliveries["m-race2"]?.state).toBe("accepted");
+    expect(s.feishu.texts.at(-1)?.text).toContain("已排入队首");
+
+    // Not immediately resent before backoff expires; clears once permission is resolved & precheck passes
+    expect(s.sends.filter((x) => x.text === "race-ok")).toHaveLength(1);
+    s.paseo.sendBehavior = async () => ({ ok: true });
+    await vi.waitFor(() => expect(s.sends.filter((x) => x.text === "race-ok")).toHaveLength(2));
+    await s.session.close();
+  });
+
+  it("T27: desktop approves plan on A while bound switched A->B->A -> TargetOps.followUpWait holds A's queue after switch-back", async () => {
+    const s = await createBoundStack({ deps: { idleFlushDelayMs: 160 } });
+    s.paseo.readBehavior = async () => page({}, "r", "t1", true);
+    await s.session.idle();
+    const plan = makePlanPerm("req-t27", "a1");
+    s.paseo.pendings.set("a1", [plan]);
+    s.session.onPermissionRequested("a1", "A1", plan);
+    await s.session.idle();
+    await s.session.handleText(incoming("hold-on-a1", "m-hold"));
+
+    await switchTo(s.session, s.paseo, s.feishu, "a2");
+    expect(s.session.currentScope()?.agentId).toBe("a2");
+
+    // Desktop approves A's plan while B is bound -> arms TargetOps.followUpWait on A
+    s.paseo.pendings.set("a1", []);
+    s.paseo.readBehavior = async () => page({});
+    s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    s.session.onPermissionResolved("a1", "A1", "req-t27", { behavior: "allow" });
+
+    // Switch back B->A immediately while followUpWait window is active
+    await switchTo(s.session, s.paseo, s.feishu, "a1");
+    expect(s.sends).toHaveLength(0);
+
+    // Once followUpWait expires without a new turn, queued message dispatches
+    await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toEqual(["hold-on-a1"]));
+    await s.session.close();
+  });
+
+  it("T28: disconnect-ended seal, hookTurnEnded(null), in-place turnId backfill, and stale-turn filtering", async () => {
+    const s = await createBoundStack();
+    await s.session.idle();
+
+    // 1. Anonymous turn_started(null) -> in-place backfill from snapshot ("t-bf") without double card
+    s.paseo.readBehavior = async () => page({}, "working", null, true);
+    s.session.onTurnStarted("a1", "A1", null);
+    await vi.waitFor(() => expect(s.feishu.cards).toHaveLength(1));
+
+    s.paseo.readBehavior = async () => page({}, "backfilled", "t-bf", true);
+    s.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "backfilled" } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.feishu.cards).toHaveLength(1); // updated same card, no second card created!
+
+    // End while disconnected -> reconnect snapshot seals it
+    s.paseo.ready = false;
+    s.paseo.readBehavior = async () => page({});
+    s.paseo.ready = true;
+    await vi.waitFor(() => expect(s.feishu.texts.some((t) => t.text.includes("已完成"))).toBe(true));
+
+    // Stale snapshot claiming t-bf is running must be ignored (no new card, no resurrect)
+    const cardsBeforeStale = s.feishu.cards.length;
+    s.paseo.readBehavior = async () => page({}, "zombie", "t-bf", true);
+    s.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "zombie" } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.feishu.cards).toHaveLength(cardsBeforeStale);
+
+    // 2. Late anonymous turn_started(null) after sealed turn is ignored; running snapshot establishes new anonymous TurnCard, and hookTurnEnded(null) seals once
+    s.session.onTurnStarted("a1", "A1", null);
+    await s.session.idle();
+    expect(s.feishu.cards).toHaveLength(cardsBeforeStale);
+
+    s.paseo.readBehavior = async () => page({}, "anon", null, true);
+    s.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "anon" } });
+    await vi.waitFor(() => expect(s.feishu.cards).toHaveLength(cardsBeforeStale + 1));
+    const remindersBefore = s.feishu.texts.length;
+    s.paseo.readBehavior = async () => page({}, "", null, false);
+    s.session.onTurnEnded("a1", "A1", null, { kind: "completed" });
+    s.session.onTurnEnded("a1", "A1", null, { kind: "completed" });
+    await s.session.idle();
+    expect(s.feishu.texts.slice(remindersBefore).filter((t) => t.text.includes("已完成"))).toHaveLength(1);
+    await s.session.close();
+  });
+
+  it("T29: /goal pause clears 3-field SentTracker via scheduleRead (even across disconnect); steer into active t1 never sets bound.sent", async () => {
+    // Part 1: /goal pause -> disconnect before readTimeline -> reconnect -> idle snapshot clears sent
+    const s = await createBoundStack();
+    await s.session.idle();
+    const pauseGate = deferred<SendResult>();
+    s.paseo.sendBehavior = async (_k, _a, text) => {
+      if (text === "/goal pause") return pauseGate.promise;
+      return { ok: true };
+    };
+    const pPause = s.session.handleText(incoming("/goal pause", "m-pause"));
+    await vi.waitFor(() => expect(s.sends).toHaveLength(1));
+
+    // Enqueue m-after while /goal pause is in flight
+    await s.session.handleText(incoming("after-pause", "m-ap"));
+    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["after-pause"]);
+
+    // Disconnect BEFORE /goal pause completes? Or disconnect right after it succeeds before readTimeline completes!
+    const readGate = deferred<TimelinePage>();
+    s.paseo.readBehavior = async () => readGate.promise;
+    pauseGate.resolve({ ok: true });
+    await pPause;
+
+    // Disconnect while post-send readTimeline hasn't cleared bound.sent
+    s.paseo.ready = false;
+    readGate.resolve(page({}));
+    await s.session.idle();
+    expect(s.sends.filter((x) => x.text === "after-pause")).toHaveLength(0);
+
+    // Reconnect: first snapshot sees idle -> clears SentTracker -> sends after-pause without deadlocking
+    s.paseo.readBehavior = async () => page({});
+    s.paseo.ready = true;
+    await vi.waitFor(() => expect(s.sends.some((x) => x.text === "after-pause")).toBe(true));
+    await s.session.close();
+
+    // Part 2: steer into active t1 never arms bound.sent
+    const s2 = await createBoundStack();
+    s2.paseo.readBehavior = async () => page({}, "r", "t1", true);
+    await s2.session.idle();
+    await s2.session.handleText(incoming("/behavior steer", "b-steer"));
+    await s2.session.handleText(incoming("steer-now", "m-st"));
+    expect(s2.sends.at(-1)).toMatchObject({ kind: "direct", text: "steer-now", behavior: "steer" });
+
+    // Switch back to queue & queue a message; when t1 ends, nothing from steer's bound.sent holds it back
+    await s2.session.handleText(incoming("/behavior queue", "b-q"));
+    await s2.session.handleText(incoming("after-steer", "m-as"));
+    s2.paseo.readBehavior = async () => page({});
+    s2.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await vi.waitFor(() => expect(s2.sends.some((x) => x.text === "after-steer")).toBe(true));
+    await s2.session.close();
+  });
+
+  it("T30: untracked hooks, decided snapshot filter, A->B->A readSlot wake, unarchive vs mid-verify archive, and unbound cmds", async () => {
+    // T30a + T30b: untracked agent filtered; decided request filtered from stale snapshot
+    const decInit = emptyState();
+    decInit.decidedPermissions["req-decided"] = { decision: "deny", at: 1 };
+    const s = await createBoundStack({ persisted: decInit });
+    await s.session.idle();
+    s.session.onPermissionResolved("untracked-agent", "U", "req-untracked", { behavior: "allow" });
+    await s.session.idle();
+    expect(s.store.state.decidedPermissions["req-untracked"]).toBeUndefined();
+
+    const cardsBefore = s.feishu.cards.length;
+    s.paseo.readBehavior = async () =>
+      page({
+        agent: {
+          title: "A1",
+          status: "idle",
+          pendingPermissions: [{ id: "req-decided", kind: "tool", provider: "codex", name: "exec" }],
+        } as unknown as TimelinePage["agent"],
+      });
+    s.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "ping" } });
+    await s.session.idle();
+    expect(s.feishu.cards).toHaveLength(cardsBefore);
+
+    // T30c: A->B->A while A's old readTimeline is still hung -> release of readSlot wakes new A read
+    const hungA = deferred<TimelinePage>();
+    let readsA = 0;
+    s.paseo.readBehavior = async (id) => {
+      if (id === "a1") {
+        readsA += 1;
+        return readsA === 1 ? hungA.promise : page({ agentId: "a1" });
+      }
+      return page({ agentId: id });
+    };
+    s.paseo.emitTimeline("a1", { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "slow" } });
+    await vi.waitFor(() => expect(readsA).toBe(1));
+    await switchTo(s.session, s.paseo, s.feishu, "a2");
+    await switchTo(s.session, s.paseo, s.feishu, "a1");
+    hungA.resolve(page({ agentId: "a1" }));
+    await vi.waitFor(() => expect(readsA).toBe(2));
+
+    // T30d: unarchived A reselect succeeds (startedSeq > archivedAtSeq); mid-verify archive blocks (archivedAtSeq > startedSeq)
+    s.session.onAgentArchived("a1", "A1");
+    await s.session.idle();
+    s.paseo.agents.set("a1", agentSummary({ id: "a1", archived: false }));
+    await switchTo(s.session, s.paseo, s.feishu, "a1");
+    expect(s.session.currentScope()?.agentId).toBe("a1");
+
+    // Mid-verify archive: verifySwitch(a2) begins, hookArchived(a2) fires mid-flight -> blocked!
+    s.paseo.agents.set("a2", agentSummary({ id: "a2", archived: false }));
+    await s.session.handleText(incoming("/sessions"));
+    await s.session.idle();
+    const pickArch = s.feishu.cards.at(-1)!;
+    const archRev = s.store.state.binding!.pickerRevision;
+    await s.session.handleCardAction({
+      messageId: pickArch.messageId,
+      chatId: CHAT,
+      action: { action: "select_workspace", workspaceId: "w1", pickerRevision: archRev },
+    });
+    await s.session.idle();
+    const vGate = deferred<AgentSummary | null>();
+    const origRef = s.paseo.refreshAgent.bind(s.paseo);
+    s.paseo.refreshAgent = async () => vGate.promise;
+    await s.session.handleCardAction({
+      messageId: pickArch.messageId,
+      chatId: CHAT,
+      action: { action: "select_agent", agentId: "a2", pickerRevision: archRev },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    s.session.onAgentArchived("a2", "A2");
+    s.paseo.refreshAgent = origRef;
+    vGate.resolve(agentSummary({ id: "a2", archived: false }));
+    await s.session.idle();
+    expect(s.session.currentScope()?.agentId).toBe("a1");
+    await s.session.close();
+
+    // T30e: unbound /help navigation & /shell confirm clickable
+    const sUnbound = await createBoundStack({ agentId: null });
+    await sUnbound.session.handleText(incoming("/help"));
+    await vi.waitFor(() => expect(sUnbound.feishu.cards).toHaveLength(1));
+    const navRes = await sUnbound.session.handleCardAction({
+      messageId: sUnbound.feishu.cards[0]!.messageId,
+      chatId: CHAT,
+      action: { action: "navigate", destination: "commands" },
+    });
+    expect(navRes.toast.type).toBe("loading");
+    await vi.waitFor(() => expect(sUnbound.feishu.cards).toHaveLength(2));
+
+    await sUnbound.session.handleText(incoming("/shell rm -rf foo"));
+    const confirmId = sUnbound.store.state.shellPending!.id;
+    await sUnbound.session.handleCardAction({
+      messageId: "c-u",
+      chatId: CHAT,
+      action: { action: "shell_confirm", id: confirmId },
+    });
+    await vi.waitFor(() => expect(sUnbound.shell.started).toHaveLength(1));
+    expect(sUnbound.shell.started[0]!.cwd).toBe("/tmp/default");
+    await sUnbound.session.close();
+  });
+
+  it("V4-A1: startup restores persisted inFlight with unsent:true back to queue[0] without warning and sends once ready", async () => {
+    const init = emptyState();
+    init.binding = {
+      chatId: CHAT,
+      openId: OWNER,
+      agentId: "a1",
+      bindingRevision: 1,
+      pickerMessageId: "p1",
+      pickerRevision: 1,
+      pickerWorkspaceId: null,
+    };
+    init.inFlight["a1"] = { id: "id-u1", text: "confirmed-unsent", behavior: "steer", at: 10, unsent: true };
+    init.queue["a1"] = [{ id: "id-u2", text: "queued-after", behavior: "steer", at: 20 }];
+
+    const s = await createBoundStack({ persisted: init });
+    s.paseo.sendBehavior = async (_k, _a, text) => {
+      if (text === "confirmed-unsent") {
+        s.paseo.readBehavior = async () => page({}, "running", "t-u1", true);
+        s.session.onTurnStarted("a1", "A1", "t-u1");
+      }
+      return { ok: true };
+    };
+    await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toEqual(["confirmed-unsent"]));
+    expect(s.feishu.texts.some((t) => t.text.includes("可能已发出"))).toBe(false);
+    expect(s.store.state.inFlight["a1"]).toBeUndefined();
+    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["queued-after"]);
+    await s.session.close();
+  });
+
+  it("V4-A2: stale-generation doneSend for out-of-band /goal pause wakes current A binding after A->B->A", async () => {
+    const s = await createBoundStack();
+    await s.session.idle();
+
+    const pauseGate = deferred<SendResult>();
+    s.paseo.sendBehavior = async (_k, _a, text) => {
+      if (text === "/goal pause") return pauseGate.promise;
+      return { ok: true };
+    };
+    const pPause = s.session.handleText(incoming("/goal pause", "m-p"));
+    await vi.waitFor(() => expect(s.sends).toHaveLength(1));
+
+    // Switch A -> B -> A while /goal pause is in flight (so A re-binds with generation 3, writeSlot held by gen 1)
+    await switchTo(s.session, s.paseo, s.feishu, "a2");
+    await switchTo(s.session, s.paseo, s.feishu, "a1");
+    await s.session.handleText(incoming("queued-after-aba", "m-aba"));
+    expect(s.sends.filter((x) => x.text === "queued-after-aba")).toHaveLength(0);
+
+    // Resolve old gen 1 pause -> must release writeSlot AND wake current gen 3 A binding to flush queued-after-aba!
+    pauseGate.resolve({ ok: true });
+    await pPause;
+    await vi.waitFor(() => expect(s.sends.some((x) => x.text === "queued-after-aba")).toBe(true));
+    await s.session.close();
+  });
+
+  it("V4-A3: retiredCards preserves rotating old card messageId across A->B->A backfill and overwrites late PATCH with expired finalCard", async () => {
+    const s = await createBoundStack();
+    const rawQ = {
+      id: "req-v4a3",
+      provider: "codex",
+      kind: "question",
+      name: "AskUserQuestion",
+      title: "Pick",
+      description: "Pick one",
+      input: { questions: [{ question: "Which?", header: "Which", options: [{ label: "A" }], allowOther: true }] },
+    };
+    const permQ: PendingPermission = {
+      requestId: "req-v4a3",
+      agentId: "a1",
+      kind: "question",
+      title: "Pick",
+      summary: "Pick one",
+      questions: [
+        {
+          question: "Which?",
+          header: "Which",
+          options: [{ label: "A" }],
+          multiSelect: false,
+          allowOther: true,
+          allowEmpty: false,
+        },
+      ],
+      mappable: true,
+    };
+    s.paseo.pendings.set("a1", [permQ]);
+    const snapQ = () =>
+      page({ agent: { title: "A1", status: "idle", pendingPermissions: [rawQ] } as unknown as TimelinePage["agent"] });
+    s.paseo.readBehavior = async (id) => (id === "a1" ? snapQ() : page({ agentId: id }));
+    s.session.onPermissionRequested("a1", "A1", permQ);
+    await s.session.idle();
+    const oldCard = s.feishu.cards.at(-1)!;
+    const oldSubmit = extractBtnToken(oldCard.card, "提交自定义回答");
+
+    // Start rotating oldCard and hold PATCH
+    const patchGate = deferred<void>();
+    s.feishu.updateCardBehavior = async (mid, card) => {
+      if (mid === oldCard.messageId && JSON.stringify(card).includes("请填写")) {
+        await patchGate.promise;
+      }
+      s.feishu.updates.push({ messageId: mid, card });
+    };
+    await s.session.handleCardAction({
+      messageId: oldCard.messageId,
+      chatId: CHAT,
+      action: { action: "question_submit", t: oldSubmit },
+      formValue: { q0_txt: "   " },
+    });
+
+    // Switch A -> B -> A while old PATCH is still in flight
+    await switchTo(s.session, s.paseo, s.feishu, "a2");
+    await switchTo(s.session, s.paseo, s.feishu, "a1");
+    await vi.waitFor(() =>
+      expect(
+        s.feishu.cards.some(
+          (c) => c.messageId !== oldCard.messageId && JSON.stringify(c.card).includes("提交自定义回答"),
+        ),
+      ).toBe(true),
+    );
+    const backfilledNewCard = s.feishu.cards
+      .filter((c) => c.messageId !== oldCard.messageId && JSON.stringify(c.card).includes("提交自定义回答"))
+      .at(-1)!;
+    expect(backfilledNewCard).toBeDefined();
+
+    // Release old PATCH -> must trigger overwrite updateCard(oldCard.messageId, expiredFinalCard)
+    patchGate.resolve();
+    await s.session.idle();
+    const oldUpdates = s.feishu.updates.filter((u) => u.messageId === oldCard.messageId);
+    expect(JSON.stringify(oldUpdates.at(-1)!.card)).toContain("Paseo · 请求已过期");
+    // And backfilled new card remains usable
+    const newOptTok = extractBtnToken(backfilledNewCard.card, "A");
+    await s.session.handleCardAction({
+      messageId: backfilledNewCard.messageId,
+      chatId: CHAT,
+      action: { action: "question_option", t: newOptTok },
+    });
+    await s.session.idle();
+    expect(s.store.state.decidedPermissions["req-v4a3"]?.decision).toBe("answered");
+    await s.session.close();
+  });
+
+  it("V4-A4: OpenCode ambiguous domain event ({ behavior: allow }) + unconfirmed/failed RPC settles neutral unconfirmed without guessing answer", async () => {
+    const s = await createBoundStack();
+    await s.session.idle();
+    const q: PendingPermission = {
+      requestId: "req-opencode",
+      agentId: "a1",
+      kind: "question",
+      title: "Framework",
+      summary: "Choose framework",
+      questions: [
+        {
+          question: "Framework?",
+          header: "Framework",
+          options: [{ label: "Vitest" }],
+          multiSelect: false,
+          allowOther: true,
+          allowEmpty: false,
+        },
+      ],
+      mappable: true,
+    };
+    s.paseo.pendings.set("a1", [q]);
+    s.session.onPermissionRequested("a1", "OpenCode", q);
+    await s.session.idle();
+    const msg = s.feishu.cards.at(-1)!;
+    const submitTok = extractBtnToken(msg.card, "提交自定义回答");
+
+    const rpcGate = deferred<RespondPermissionResult>();
+    s.paseo.respondBehavior = async () => rpcGate.promise;
+    await s.session.handleCardAction({
+      messageId: msg.messageId,
+      chatId: CHAT,
+      action: { action: "question_submit", t: submitTok },
+      formValue: { q0_txt: "Mocha" },
+    });
+    await vi.waitFor(() => expect(s.paseo.responds).toHaveLength(1));
+
+    // Domain event only carries { behavior: "allow" } (ambiguous vs submitted answer "Mocha")
+    s.paseo.pendings.set("a1", []);
+    s.session.onPermissionResolved("a1", "OpenCode", "req-opencode", { behavior: "allow" });
+    rpcGate.resolve({ ok: false, reason: "failed" });
+    await s.session.idle();
+
+    expect(s.store.state.decidedPermissions["req-opencode"]?.decision).toBe("unconfirmed");
+    const openCodeCardJson = JSON.stringify(s.feishu.updates.at(-1)!.card);
+    expect(openCodeCardJson).toContain("Paseo · 已处理");
+    expect(openCodeCardJson).toContain("请求已处理，结果待核对");
+    expect(openCodeCardJson).not.toContain("Mocha");
+    await s.session.close();
+  });
+
+  it("V4-A5: archived agent receiving not_connected for in-flight dispatchSend clears inFlight, returns m1 to queue, and unblocking resend after unarchive works", async () => {
+    const s = await createBoundStack();
+    s.paseo.readBehavior = async () => page({}, "r", "t0", true);
+    await s.session.idle();
+    await s.session.handleText(incoming("arch-unsent", "m-a5"));
+
+    const sendGate = deferred<SendResult>();
+    s.paseo.readBehavior = async () => page({});
+    s.paseo.sendBehavior = async () => sendGate.promise;
+    s.session.onTurnEnded("a1", "A1", "t0", { kind: "completed" });
+    await vi.waitFor(() => expect(s.sends).toHaveLength(1));
+
+    // Archived while m-a5 is in flight -> returns not_connected while ops.archived === true
+    s.session.onAgentArchived("a1", "A1");
+    await vi.waitFor(() => expect(s.feishu.texts.some((t) => t.text.includes("已归档"))).toBe(true));
+    sendGate.resolve({ ok: false, reason: "not_connected" });
+    await s.session.idle();
+
+    expect(s.store.state.inFlight["a1"]).toBeUndefined();
+    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["arch-unsent"]);
+    expect(s.feishu.texts.some((t) => t.text.includes("确定未发出"))).toBe(true);
+
+    // Unarchive & reselect -> queue advances immediately!
+    s.paseo.sendBehavior = async () => ({ ok: true });
+    s.paseo.agents.set("a1", agentSummary({ id: "a1", archived: false }));
+    await switchTo(s.session, s.paseo, s.feishu, "a1");
+    await vi.waitFor(() => expect(s.sends.filter((x) => x.text === "arch-unsent")).toHaveLength(2));
+    await s.session.close();
+  });
+
+  it("V4-A6: idle queue mode directSend handles unknown & not_connected cleanly in deliveries and user text", async () => {
+    const s = await createBoundStack();
+    await s.session.idle();
+
+    const readsBeforeUnknown = s.paseo.readCalls.length;
+    s.paseo.sendBehavior = async () => ({ ok: false, reason: "unknown" });
+    await s.session.handleText(incoming("idle-u", "id-u"));
+    expect(s.store.state.deliveries["id-u"]?.state).toBe("unknown");
+    expect(s.feishu.texts.at(-1)?.text).toContain("未自动重发");
+
+    // Wait for post-unknown readDue + readTimeline to restore bound.view === "ready"
+    await vi.waitFor(() => expect(s.paseo.readCalls.length).toBeGreaterThan(readsBeforeUnknown));
+    await s.session.idle();
+    s.paseo.sendBehavior = async () => ({ ok: false, reason: "not_connected" });
+    await s.session.handleText(incoming("idle-nc", "id-nc"));
+    expect(s.store.state.deliveries["id-nc"]?.state).toBe("rejected");
+    expect(s.feishu.texts.at(-1)?.text).toContain("Paseo 未连接");
+    await s.session.close();
+  });
+
+  it("V4-B1 & V4-B2: donePrecheckSend ignores its own writeSlot(opId) when checking idle; fast idle direct turn clears bound.sent when sealed TurnCard stays bound", async () => {
+    const s = await createBoundStack();
+    // Leave a sealed TurnCard attached from prior turn t1
+    s.paseo.readBehavior = async () => page({}, "p1", "t1", true);
+    await s.session.idle();
+    s.paseo.readBehavior = async () => page({});
+    s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await s.session.idle();
+
+    // V4-B2: direct idle send starts & completes fast turn tFast WITHOUT emitting hookTurnStarted first
+    s.paseo.sendBehavior = async (_k, aid) => {
+      s.session.onTurnEnded(aid, "A1", "t-fast", { kind: "completed" });
+      return { ok: true };
+    };
+    await s.session.handleText(incoming("fast-direct", "m-fast"));
+    // Because V4-B2 cleared bound.sent despite sealed TurnCard, next idle text sends straight away without queueing!
+    await s.session.handleText(incoming("follow-fast", "m-fast2"));
+    expect(s.sends.map((x) => x.text)).toEqual(["fast-direct", "follow-fast"]);
+    expect(s.store.state.queue["a1"]).toBeUndefined();
+
+    // V4-B1: queue precheck runs while holding its own writeSlot -> must proceed to dispatchSend
+    s.paseo.readBehavior = async () => page({}, "r", "t2", true);
+    s.session.onTurnStarted("a1", "A1", "t2");
+    await s.session.idle();
+    await s.session.handleText(incoming("q-b1", "m-b1"));
+    s.paseo.readBehavior = async () => page({});
+    s.paseo.sendBehavior = async () => ({ ok: true });
+    s.session.onTurnEnded("a1", "A1", "t2", { kind: "completed" });
+    await vi.waitFor(() => expect(s.sends.some((x) => x.text === "q-b1")).toBe(true));
+    await s.session.close();
+  });
+
+  it("V4-B3: tracked non-bound cardless agent receiving hookPermissionResolved persists decidedPermissions and arms followUpWait", async () => {
+    const init = emptyState();
+    init.binding = {
+      chatId: CHAT,
+      openId: OWNER,
+      agentId: "a1",
+      bindingRevision: 1,
+      pickerMessageId: "p1",
+      pickerRevision: 1,
+      pickerWorkspaceId: null,
+    };
+    init.queue["a2"] = [{ id: "q-a2", text: "wait-on-a2", behavior: "steer", at: 10 }];
+    const s = await createBoundStack({ persisted: init, deps: { idleFlushDelayMs: 120 } });
+    await s.session.idle();
+
+    // a2 is tracked via persisted.queue["a2"], not bound and has no RequestRecord -> external allow records & arms followUpWait
+    s.session.onPermissionResolved("a2", "A2", "req-cardless-a2", { behavior: "allow" });
+    await s.session.idle();
+    expect(s.store.state.decidedPermissions["req-cardless-a2"]?.decision).toBe("resolved_elsewhere");
+
+    // Switching to a2 immediately does NOT jump ahead of followUpWait until delay elapses
+    await switchTo(s.session, s.paseo, s.feishu, "a2");
+    expect(s.sends).toHaveLength(0);
+    await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toEqual(["wait-on-a2"]));
+    await s.session.close();
+  });
+});
