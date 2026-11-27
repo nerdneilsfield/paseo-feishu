@@ -6,9 +6,11 @@
 
 import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import type {
+  DecidedPermissionState,
   FeishuCard,
   PendingPermission,
   PermissionAction,
+  PersistedInFlight,
   PersistedState,
   QueuedMessage,
   ReplyView,
@@ -17,19 +19,12 @@ import type {
 import { RECORD_LIMIT } from "./contracts.js";
 import type { HistoryPosition } from "./history.js";
 
+export type { PersistedInFlight };
+
 /** 操作 id：执行器生成，进程内唯一、严格递增。 */
 export type OpId = string;
 
-/** 在途排队消息扩展：unsent=true 标记刚出队占位但尚未派发到 wire，重启必须放回队首。 */
-export type PersistedInFlight = QueuedMessage & { unsent?: true };
-
-export type PersistedStateWithInFlight = PersistedState & {
-  inFlight: Record<string, PersistedInFlight>;
-  decidedPermissions: Record<
-    string,
-    { decision: "allow" | "deny" | "answered" | "resolved_elsewhere" | "unconfirmed"; at: number }
-  >;
-};
+export type PersistedStateWithInFlight = PersistedState;
 
 export interface InFlightSendMeta {
   opId: OpId;
@@ -103,6 +98,7 @@ export interface RequestRecord {
   createdSeq: number;
   lifecycle: RequestLifecycle;
   activeOpId: OpId | null;
+  lastClickedToken?: string | null;
   submitted: RequestSubmitted | null;
   observedResolution: ObservedResolution | null;
   card: RequestCardView;
@@ -146,6 +142,7 @@ export interface BoundView {
   turn: TurnCard | null;
   lastEndedTurnId: string | null;
   lastTurnSealedSeq: number;
+  minValidReadSeq: number;
   sent: SentTracker | null;
   snapshotPendingIds: Set<string>;
   history: { position: HistoryPosition; messageId: string; chatId: string } | null;
@@ -193,16 +190,23 @@ export interface SessionState {
   historyOpId: OpId | null;
 }
 
-export function normalizePersisted(raw: PersistedState): PersistedStateWithInFlight {
-  const withInFlight = raw as PersistedState & {
+export function normalizePersisted(raw: PersistedState): PersistedState {
+  const withOpt = raw as PersistedState & {
     inFlight?: Record<string, PersistedInFlight>;
-    decidedPermissions: PersistedStateWithInFlight["decidedPermissions"];
+    decidedPermissions: Record<string, { decision: DecidedPermissionState; at: number }>;
   };
   return {
     ...raw,
-    inFlight: { ...(withInFlight.inFlight ?? {}) },
-    decidedPermissions: { ...withInFlight.decidedPermissions },
+    inFlight: { ...(withOpt.inFlight ?? {}) },
+    decidedPermissions: { ...withOpt.decidedPermissions },
   };
+}
+
+let processGenerationSeq = 0;
+
+/** 生成进程内全局单调递增的绑定代次，确保同进程重启/重建会话也能区分旧 Scope。 */
+export function nextProcessGeneration(): number {
+  return ++processGenerationSeq;
 }
 
 export function createBoundView(
@@ -225,6 +229,7 @@ export function createBoundView(
     turn: null,
     lastEndedTurnId: null,
     lastTurnSealedSeq: 0,
+    minValidReadSeq: 0,
     sent: null,
     snapshotPendingIds: new Set<string>(),
     history: null,
@@ -240,7 +245,7 @@ export function createSessionState(
   let generationSeq = 0;
   let bound: BoundView | null = null;
   if (persisted.binding?.agentId) {
-    generationSeq = 1;
+    generationSeq = nextProcessGeneration();
     bound = createBoundView(persisted.binding.agentId, persisted.binding.chatId, generationSeq);
   }
   return {

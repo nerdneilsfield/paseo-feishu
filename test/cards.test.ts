@@ -364,16 +364,18 @@ describe("审批卡", () => {
     expect((modeCard["header"] as { title: { content: string } }).title.content).toContain("模式切换");
   });
 
-  test("已处理卡区分 allow/deny/answered/resolved_elsewhere/expired", () => {
+  test("已处理卡区分 allow/deny/answered/resolved_elsewhere/unconfirmed/expired", () => {
     const a = builders.permissionResolved({ agentTitle: "T", outcome: "allow", detail: "允许本次" });
     const d = builders.permissionResolved({ agentTitle: "T", outcome: "deny", detail: "拒绝" });
     const ans = builders.permissionResolved({ agentTitle: "T", outcome: "answered", detail: "Target: Prod" });
     const e = builders.permissionResolved({ agentTitle: "T", outcome: "resolved_elsewhere" });
+    const unc = builders.permissionResolved({ agentTitle: "T", outcome: "unconfirmed" });
     const exp = builders.permissionResolved({ agentTitle: "T", outcome: "expired", detail: "会话已归档" });
     expect(collectMarkdown(a)).toContain("已允许：允许本次");
     expect(collectMarkdown(d)).toContain("已拒绝：拒绝");
     expect(collectMarkdown(ans)).toContain("已回答：Target: Prod");
-    expect(collectMarkdown(e)).toContain("Paseo");
+    expect(collectMarkdown(e)).toContain("已在 Paseo 处理");
+    expect(collectMarkdown(unc)).toContain("请求已处理，结果待核对");
     expect(collectMarkdown(exp)).toContain("会话已归档");
     expect((exp["header"] as { title: { content: string } }).title.content).toContain("已过期");
   });

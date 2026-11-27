@@ -74,6 +74,10 @@ class HarnessPaseo implements PaseoPort {
   isReady(): boolean {
     return this.ready;
   }
+  onConnectionState(listener: (connected: boolean) => void): () => void {
+    listener(this.ready);
+    return () => {};
+  }
   async readStatus() {
     return {
       daemon: null,
@@ -126,6 +130,14 @@ class HarnessPaseo implements PaseoPort {
   }
   async refreshAgent(): Promise<AgentSummary | null> {
     return this.agent;
+  }
+  async precheckAgent() {
+    if (!this.ready) return { ok: false as const, reason: "not_connected" as const };
+    return { ok: true as const };
+  }
+  async dispatchSend(): Promise<SendResult> {
+    if (!this.ready) return { ok: false, reason: "not_connected" };
+    return { ok: true };
   }
   async send(
     _agentId: string,
@@ -284,7 +296,9 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
         mappable: true,
       };
       h.paseo.pendings.set("a1", [req]);
-      await h.session.onPermissionRequested(h.session.currentScope()!, "Codex", req);
+      await h.session.idle();
+      h.session.onPermissionRequested("a1", "Codex", req);
+      await h.session.idle();
       await vi.waitFor(() => expect(sentCards).toHaveLength(1));
       const cardMsgId = sentCards[0]!.messageId;
       const firstAllowVal = permBtnValue(sentCards[0]!.card, "允许本次");
@@ -332,7 +346,9 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
         ],
         mappable: true,
       };
-      await h.session.onPermissionRequested(h.session.currentScope()!, "Codex", req);
+      await h.session.idle();
+      h.session.onPermissionRequested("a1", "Codex", req);
+      await h.session.idle();
       await vi.waitFor(() => expect(sentCards).toHaveLength(1));
       const cardMsgId = sentCards[0]!.messageId;
       const firstAllowVal = permBtnValue(sentCards[0]!.card, "允许本次");
@@ -367,7 +383,9 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
         ],
         mappable: true,
       };
-      await h.session.onPermissionRequested(h.session.currentScope()!, "Codex", req);
+      await h.session.idle();
+      h.session.onPermissionRequested("a1", "Codex", req);
+      await h.session.idle();
       await vi.waitFor(() => expect(sentCards).toHaveLength(1));
       const cardMsgId = sentCards[0]!.messageId;
       const firstAllowVal = permBtnValue(sentCards[0]!.card, "允许本次");
@@ -416,7 +434,9 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
         ],
         mappable: true,
       };
-      await h.session.onPermissionRequested(h.session.currentScope()!, "QA", qReq);
+      await h.session.idle();
+      h.session.onPermissionRequested("a1", "QA", qReq);
+      await h.session.idle();
       await vi.waitFor(() => expect(sentCards).toHaveLength(1));
       const cardMsgId = sentCards[0]!.messageId;
       const origVitestVal = permBtnValue(sentCards[0]!.card, "Vitest");
@@ -443,7 +463,8 @@ describe("channel + session real @larksuite/channel 12h dedup integration (#5, #
       // Case B: updateCard 成功 -> 旧 submit 被 SDK 12h dedup 吃掉，新 submit token 可正常提交
       const qReq2: PendingPermission = { ...qReq, requestId: "req-q-dedup-2" };
       updatedCards = [];
-      await h.session.onPermissionRequested(h.session.currentScope()!, "QA", qReq2);
+      h.session.onPermissionRequested("a1", "QA", qReq2);
+      await h.session.idle();
       await vi.waitFor(() => expect(sentCards).toHaveLength(2));
       const msgId2 = sentCards[1]!.messageId;
       const oldSubmit2 = permBtnValue(sentCards[1]!.card, "提交自定义回答");

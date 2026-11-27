@@ -42,8 +42,29 @@ describe("createFileStore", () => {
     };
     s.deliveries["m1"] = { state: "accepted", at: 7 };
     s.decidedPermissions["q1"] = { decision: "answered", at: 9 };
+    s.decidedPermissions["q2"] = { decision: "unconfirmed", at: 10 };
+    s.inFlight["agent-1"] = {
+      id: "inf-1",
+      text: "queued",
+      behavior: "steer",
+      at: 11,
+      unsent: true,
+    };
     await store.save(s);
     expect(await store.load()).toEqual(s);
+  });
+
+  it("loads legacy version 1 JSON without inFlight field by defaulting inFlight to {}", async () => {
+    const p = await tmpFile("legacy-v1.json");
+    const legacy = {
+      version: 1,
+      binding: null,
+      deliveries: {},
+      notified: [],
+      decidedPermissions: {},
+    };
+    await fs.writeFile(p, JSON.stringify(legacy), "utf8");
+    expect(await createFileStore(p).load()).toEqual(emptyState());
   });
 
   it("throws StoreCorruptError on invalid JSON", async () => {

@@ -3,7 +3,10 @@ import { emptyState } from "../server/contracts.js";
 import type { ConnectablePaseoPort, FeishuChannel, SessionController, Store, TimelinePage } from "../server/contracts.js";
 
 const mocks = vi.hoisted(() => ({ paseo: vi.fn(), channel: vi.fn(), store: vi.fn() }));
-vi.mock("../server/paseo", async original => ({ ...await original<typeof import("../server/paseo")>(), createPaseoPort: mocks.paseo }));
+vi.mock("../server/paseo", async (original) => ({
+  ...(await original<typeof import("../server/paseo")>()),
+  createPaseoPort: mocks.paseo,
+}));
 vi.mock("../server/channel", () => ({ createFeishuChannel: mocks.channel }));
 vi.mock("../server/store", () => ({ createFileStore: mocks.store }));
 import { readConfig } from "../index.server.js";
@@ -12,15 +15,42 @@ import contribute from "../index.server.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(r => { resolve = r; });
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
   return { promise, resolve };
 }
-async function flush() { for (let i = 0; i < 20; i++) await Promise.resolve(); }
+async function flush() {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
 const snapshot = {
-  requestId: "read", agentId: "a", agent: { title: "Running", status: "running", activeTurn: { turnId: "t" } },
-  direction: "tail", projection: "projected", epoch: "e", reset: false, staleCursor: false, gap: false,
-  window: { minSeq: 1, maxSeq: 1, nextSeq: 2 }, startCursor: null, endCursor: null, hasOlder: false, hasNewer: false, error: null,
-  entries: [{ provider: "codex", turnId: "t", timestamp: "now", seqStart: 1, seqEnd: 1, sourceSeqRanges: [], collapsed: [], item: { type: "assistant_message", text: "running progress" } }],
+  requestId: "read",
+  agentId: "a",
+  agent: { title: "Running", status: "running", activeTurn: { turnId: "t" } },
+  direction: "tail",
+  projection: "projected",
+  epoch: "e",
+  reset: false,
+  staleCursor: false,
+  gap: false,
+  window: { minSeq: 1, maxSeq: 1, nextSeq: 2 },
+  startCursor: null,
+  endCursor: null,
+  hasOlder: false,
+  hasNewer: false,
+  error: null,
+  entries: [
+    {
+      provider: "codex",
+      turnId: "t",
+      timestamp: "now",
+      seqStart: 1,
+      seqEnd: 1,
+      sourceSeqRanges: [],
+      collapsed: [],
+      item: { type: "assistant_message", text: "running progress" },
+    },
+  ],
 } as unknown as TimelinePage;
 
 beforeEach(() => {
@@ -28,7 +58,9 @@ beforeEach(() => {
   vi.stubEnv("PASEO_FEISHU_APP_SECRET", "test-secret");
   vi.stubEnv("PASEO_FEISHU_OWNER_OPEN_ID", "owner");
 });
-afterEach(() => { vi.unstubAllEnvs(); });
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("readConfig & log redaction", () => {
   it("accepts PASEO_FEISHU_* vars while preserving FEISHU_DOMAIN, PASEO_URL, PASEO_PASSWORD, STATE_FILE, and PASEO_HOME", () => {
@@ -108,9 +140,7 @@ describe("readConfig & log redaction", () => {
     try {
       logError(
         "test.redact",
-        new Error(
-          'boom super-app-secret super-paseo-pass authToken="tok_abc" auth_token=tok_xyz',
-        ),
+        new Error('boom super-app-secret super-paseo-pass authToken="tok_abc" auth_token=tok_xyz'),
       );
       const output = errSpy.mock.calls.flat().join("\n");
       expect(output).not.toContain("super-app-secret");
@@ -125,29 +155,54 @@ describe("readConfig & log redaction", () => {
 });
 
 describe("real startup assembly with restored session", () => {
-  it.each(["connection first", "session first"])("%s starts observing a running binding without user input", async order => {
-    const connection = deferred<void>(); const load = deferred<ReturnType<typeof emptyState>>();
+  it.each(["connection first", "session first"])("%s starts observing a running binding without user input", async (order) => {
+    const connection = deferred<void>();
+    const load = deferred<ReturnType<typeof emptyState>>();
     let ready = false;
+    const connListeners = new Set<(c: boolean) => void>();
     let session: SessionController | undefined;
     const unsubscribe = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "sub", release: async () => {} });
     const paseo = {
-      connect: vi.fn(async () => { await connection.promise; ready = true; }), isReady: () => ready,
-      subscribeTimeline: vi.fn(() => unsubscribe), readTimeline: vi.fn(async () => snapshot), close: vi.fn(async () => {}),
+      connect: vi.fn(async () => {
+        await connection.promise;
+        ready = true;
+        for (const cb of connListeners) cb(true);
+      }),
+      isReady: () => ready,
+      onConnectionState: vi.fn((cb: (c: boolean) => void) => {
+        connListeners.add(cb);
+        cb(ready);
+        return () => connListeners.delete(cb);
+      }),
+      precheckAgent: vi.fn(async () => ({ ok: true as const })),
+      dispatchSend: vi.fn(async () => ({ ok: true as const })),
+      subscribeTimeline: vi.fn(() => unsubscribe),
+      readTimeline: vi.fn(async () => snapshot),
+      close: vi.fn(async () => {}),
     };
     const feishu = { sendCard: vi.fn(async () => "reply"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
-    const channel = { port: feishu, start: vi.fn(async (created: SessionController) => { session = created; }), stop: vi.fn(async () => {}) };
+    const channel = {
+      port: feishu,
+      start: vi.fn(async (created: SessionController) => {
+        session = created;
+      }),
+      stop: vi.fn(async () => {}),
+    };
     const store: Store = { load: () => load.promise, save: vi.fn(async () => {}) };
     mocks.paseo.mockReturnValue(paseo as unknown as ConnectablePaseoPort);
-    mocks.channel.mockReturnValue(channel as FeishuChannel); mocks.store.mockReturnValue(store);
+    mocks.channel.mockReturnValue(channel as FeishuChannel);
+    mocks.store.mockReturnValue(store);
     const cleanup = contribute({ on: vi.fn() } as unknown as Parameters<typeof contribute>[0]);
     const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null , pickerWorkspaceId: null};
+    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null, pickerWorkspaceId: null };
     if (order === "connection first") {
-      connection.resolve(); await flush();
+      connection.resolve();
+      await flush();
       expect(channel.start).not.toHaveBeenCalled();
       load.resolve(state);
     } else {
-      load.resolve(state); await flush();
+      load.resolve(state);
+      await flush();
       expect(session?.currentScope()?.agentId).toBe("a");
       expect(paseo.subscribeTimeline).not.toHaveBeenCalled();
       connection.resolve();
@@ -157,20 +212,37 @@ describe("real startup assembly with restored session", () => {
     expect(paseo.readTimeline).toHaveBeenCalledOnce();
     expect(JSON.stringify(feishu.sendCard.mock.calls)).toContain("running progress");
     expect(channel.start).toHaveBeenCalledOnce();
-    cleanup(); await flush();
+    cleanup();
+    await flush();
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
-  it("finalizes and reminds once through real session scopes with equal values and distinct identities", async () => {
+
+  it("finalizes and reminds once through real session executor with equal values and distinct identities", async () => {
     let session: SessionController | undefined;
     const unsubscribe = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "sub", release: async () => {} });
     const paseo = {
-      connect: vi.fn(async () => {}), isReady: () => true,
-      subscribeTimeline: vi.fn(() => unsubscribe), readTimeline: vi.fn(async () => snapshot), close: vi.fn(async () => {}),
+      connect: vi.fn(async () => {}),
+      isReady: () => true,
+      onConnectionState: vi.fn((cb: (c: boolean) => void) => {
+        cb(true);
+        return () => {};
+      }),
+      precheckAgent: vi.fn(async () => ({ ok: true as const })),
+      dispatchSend: vi.fn(async () => ({ ok: true as const })),
+      subscribeTimeline: vi.fn(() => unsubscribe),
+      readTimeline: vi.fn(async () => snapshot),
+      close: vi.fn(async () => {}),
     };
     const feishu = { sendCard: vi.fn(async () => "reply"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
-    const channel = { port: feishu, start: vi.fn(async (created: SessionController) => { session = created; }), stop: vi.fn(async () => {}) };
+    const channel = {
+      port: feishu,
+      start: vi.fn(async (created: SessionController) => {
+        session = created;
+      }),
+      stop: vi.fn(async () => {}),
+    };
     const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null , pickerWorkspaceId: null};
+    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null, pickerWorkspaceId: null };
     mocks.paseo.mockReturnValue(paseo as unknown as ConnectablePaseoPort);
     mocks.channel.mockReturnValue(channel as FeishuChannel);
     mocks.store.mockReturnValue({ load: async () => state, save: vi.fn(async () => {}) } satisfies Store);
@@ -178,35 +250,57 @@ describe("real startup assembly with restored session", () => {
     const cleanup = contribute({ on } as unknown as Parameters<typeof contribute>[0]);
     try {
       await flush();
+      await session!.idle();
       const first = session!.currentScope()!;
       const second = session!.currentScope()!;
       expect(first).not.toBe(second);
       expect(first).toEqual(second);
-      expect(session!.isCurrentScope(first)).toBe(true);
-      expect(session!.isCurrentScope(second)).toBe(true);
       expect(feishu.sendCard).toHaveBeenCalledOnce();
       const ended = on.mock.calls.find(([name]) => name === "agent.turn_ended")![1];
-      // 0.13 起 hook 的 timeline 恒为空，最终答复经 context.paseo 回读。
       const event = {
-        agent: { id: "a", title: "Running" }, turnId: "t", outcome: { kind: "completed" }, timeline: [],
+        agent: { id: "a", title: "Running" },
+        turnId: "t",
+        outcome: { kind: "completed" },
+        timeline: [],
       };
       const context = {
-        paseo: { agents: { ref: () => ({ timeline: { refetch: async () => ({
-          ...snapshot,
-          entries: [{ provider: "codex", turnId: "t", timestamp: "now", seqStart: 1, seqEnd: 1, sourceSeqRanges: [], collapsed: [], item: { type: "assistant_message", text: "final answer" } }],
-        }) } }) } },
+        paseo: {
+          agents: {
+            ref: () => ({
+              timeline: {
+                refetch: async () => ({
+                  ...snapshot,
+                  entries: [
+                    {
+                      provider: "codex",
+                      turnId: "t",
+                      timestamp: "now",
+                      seqStart: 1,
+                      seqEnd: 1,
+                      sourceSeqRanges: [],
+                      collapsed: [],
+                      item: { type: "assistant_message", text: "final answer" },
+                    },
+                  ],
+                }),
+              },
+            }),
+          },
+        },
       };
-      await ended(event, context); await flush();
+      ended(event, context);
+      await session!.idle();
       expect(feishu.updateCard).toHaveBeenCalledOnce();
       expect(JSON.stringify(feishu.updateCard.mock.calls)).toContain("final answer");
       expect(JSON.stringify(feishu.updateCard.mock.calls)).toContain("已完成");
       expect(feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "Running · 已完成");
-      await ended(event, context); await flush();
+      ended(event, context);
+      await session!.idle();
       expect(feishu.updateCard).toHaveBeenCalledOnce();
       expect(feishu.sendText).toHaveBeenCalledOnce();
     } finally {
-      cleanup(); await flush();
+      cleanup();
+      await flush();
     }
   });
-
 });

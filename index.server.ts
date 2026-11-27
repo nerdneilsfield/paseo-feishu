@@ -67,7 +67,6 @@ export default function contribute(server: PluginServerContext): () => void {
   try {
     config = readConfig(process.env);
   } catch (err) {
-    // 配置缺失：不启动任何连接，插件保持空载并把原因写进日志。
     logError("config", err);
     return () => {};
   }
@@ -89,21 +88,15 @@ export default function contribute(server: PluginServerContext): () => void {
   let stopped = false;
 
   const shell = createShellPort({
-    // 用 daemon 继承来的 $SHELL，而不是写死 /bin/sh：命令里的语法和 PATH
-    // 与你在终端里跑的一致。拿不到就退回 /bin/sh。
     shell: defaultShell(process.env),
     jobsDir: join(dirname(config.stateFile), "jobs"),
   });
 
-  // hook 路径用 context.paseo 之外的独立 client 只做主动操作；hook 本身不依赖它。
-  registerNotifications(server, { session: () => session, feishu: channel.port, cards });
+  registerNotifications(server, { session: () => session });
 
   void (async () => {
-    // 先连 Paseo（不阻塞），再起 session，最后连飞书：飞书消息进来时 session 必须已就绪。
-    const connection = paseo.connect();
-    void connection.then(() => {
-      if (!stopped && paseo.isReady()) session?.resumeObservation();
-    });
+    // 非阻塞启动 Paseo 连接（由 paseo.onConnectionState 自动驱动观测），再载入 session 并启动飞书通道。
+    void paseo.connect();
     logInfo("startup.session.loading", { stateFile: config.stateFile });
     const created = await createSession({
       ownerOpenId: config.ownerOpenId,
@@ -119,7 +112,6 @@ export default function contribute(server: PluginServerContext): () => void {
       return;
     }
     session = created;
-    if (paseo.isReady()) created.resumeObservation();
     logInfo("startup.session.ready", { agentId: idHint(created.currentScope()?.agentId) });
     await channel.start(created);
     logInfo("startup.ready", { paseoConnected: paseo.isReady() });
@@ -128,11 +120,12 @@ export default function contribute(server: PluginServerContext): () => void {
   return () => {
     stopped = true;
     logInfo("shutdown.started");
-    // 关闭只有约 4 秒：并行收尾，各自吞掉错误。
     void Promise.allSettled([
       channel.stop(),
-      session?.close(),
-      paseo.close(),
+      (async () => {
+        await session?.close();
+        await paseo.close();
+      })(),
     ]);
   };
 }

@@ -1,32 +1,37 @@
+import { randomUUID } from "node:crypto";
 import * as os from "node:os";
-import { createPaseoClient } from "@getpaseo/client";
-import type { PaseoAgent, PaseoClient } from "@getpaseo/client";
+import { createPaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { AgentPermissionRequest, AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import { excerpt } from "./history.js";
 import { idHint, logError, logInfo } from "./log.js";
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { parseQuestionFormQuestions } from "./permissions.js";
 import type {
   ActiveTurnBehavior,
   AgentSummary,
+  ConnectablePaseoPort,
   DaemonStatus,
   HostStatus,
-  StatusSnapshot,
-  WorkspaceSummary,
-  ConnectablePaseoPort,
   PendingPermission,
   PermissionAction,
   PluginConfig,
+  PrecheckResult,
+  RespondPermissionResult,
   SendOptions,
   SendResult,
+  StatusSnapshot,
+  WorkspaceSummary,
 } from "./contracts.js";
 
 /** 权限摘要上限：只给操作人看个大概，不带完整命令与输出。 */
 const PERMISSION_SUMMARY_LIMIT = 300;
 /** 计划审阅正文上限：安全截断，过长回 Paseo 查看。 */
 const PLAN_TEXT_LIMIT = 3000;
-/** 异步 provider 应答后的短退避确认间隔（约 2.8 秒总窗口）。 */
+/** 不支持定向回执的旧 daemon：应答后短退避确认间隔。 */
 const DEFAULT_PERMISSION_CONFIRM_DELAYS_MS = [0, 150, 350, 800, 1500] as const;
+/** 新版 daemon 定向回执 respondToPermissionAndWait 超时上限。 */
+const DEFAULT_PERMISSION_WAIT_TIMEOUT_MS = 5000;
 const AGENTS_PAGE_LIMIT = 200;
 /** 分页上限：游标不自进时，无限循环会把等待中的飞书 handler 一起拖住。 */
 const AGENTS_PAGE_MAX = 20;
@@ -182,20 +187,31 @@ function sendErrorReason(err: unknown): "rejected" | "unknown" {
 
 export function createPaseoPort(
   config: Pick<PluginConfig, "paseoUrl" | "paseoPassword">,
-  options: { permissionConfirmDelaysMs?: readonly number[] } = {},
+  options: {
+    permissionConfirmDelaysMs?: readonly number[];
+    permissionWaitTimeoutMs?: number;
+  } = {},
 ): ConnectablePaseoPort {
   const confirmDelays =
     options.permissionConfirmDelaysMs && options.permissionConfirmDelaysMs.length > 0
       ? options.permissionConfirmDelaysMs
       : DEFAULT_PERMISSION_CONFIRM_DELAYS_MS;
-  const client: PaseoClient = createPaseoClient({
+  const permissionWaitTimeoutMs =
+    options.permissionWaitTimeoutMs ?? DEFAULT_PERMISSION_WAIT_TIMEOUT_MS;
+
+  // 注意：严禁在此 DaemonClient 上调用 observeEvents(["agent_permission_resolved"])，
+  // 防止他端广播事件混入 respondToPermissionAndWait 的定向回执 select 回调。
+  const daemonClient = new DaemonClient({
     url: config.paseoUrl,
+    clientId: `paseo-feishu-${randomUUID()}`,
+    clientType: "cli",
     ...(config.paseoPassword ? { password: config.paseoPassword } : {}),
-    // 用 SDK 自带的重连机制，不自己另起重连循环。
     reconnect: { enabled: true },
   });
+  const api: PaseoApi = createPaseoApi(daemonClient);
+
   function isConnected(): boolean {
-    return client.getConnectionState().status === "connected";
+    return daemonClient.getConnectionState().status === "connected";
   }
 
   function ensureReady(): void {
@@ -205,7 +221,7 @@ export function createPaseoPort(
   }
 
   // daemon.get_status 只存在于底层 DaemonClient，公开的 PaseoApi 不暴露它。
-  // 因此状态探查自己开一条短连接，用完立刻关，不与主连接共享生命周期。
+  // 状态探查单独开一条短连接，用完即关，不与主连接共享生命周期。
   async function readStatus(): Promise<StatusSnapshot> {
     const host: HostStatus = {
       hostname: os.hostname(),
@@ -236,10 +252,13 @@ export function createPaseoPort(
         startedAt: raw.startedAt ?? null,
         listen: raw.listen ?? null,
         relay: raw.relay ? { enabled: raw.relay.enabled, endpoint: raw.relay.endpoint } : null,
-        providers: raw.providers.map((p) => ({ provider: p.provider, available: p.available, error: p.error ?? null })),
+        providers: raw.providers.map((p) => ({
+          provider: p.provider,
+          available: p.available,
+          error: p.error ?? null,
+        })),
       };
     } catch (err) {
-      // 状态页本身不能因为读不到状态就失败：如实报告原因。
       daemonError = err instanceof Error ? err.message : String(err);
       logError("paseo.status.failed", err, {}, [config.paseoPassword ?? ""]);
     } finally {
@@ -260,7 +279,7 @@ export function createPaseoPort(
     let cursor: string | undefined;
     let pages = 0;
     for (;;) {
-      const page = await client.agents.list(
+      const page = await api.agents.list(
         cursor
           ? { page: { limit: AGENTS_PAGE_LIMIT, cursor } }
           : { page: { limit: AGENTS_PAGE_LIMIT } },
@@ -269,7 +288,6 @@ export function createPaseoPort(
         if (entry.agent.archivedAt != null) continue;
         out.push(toAgentSummary(entry.agent));
       }
-      // 游标不前进或返回异常多页就不该继续转：调用方在飞书 handler 里等它。
       if (!page.pageInfo.hasMore || !page.pageInfo.nextCursor) break;
       if (page.pageInfo.nextCursor === cursor) break;
       if (++pages >= AGENTS_PAGE_MAX) break;
@@ -278,9 +296,65 @@ export function createPaseoPort(
     return out;
   }
 
+  async function precheckAgentImpl(
+    agentId: string,
+    options?: SendOptions,
+  ): Promise<PrecheckResult> {
+    if (!isConnected()) return { ok: false, reason: "not_connected" };
+    const handle = api.agents.ref(agentId);
+    let snapshot: PaseoAgent;
+    try {
+      const result = await handle.refresh();
+      if (!result) return { ok: false, reason: "not_found" };
+      snapshot = result.agent;
+    } catch {
+      // 只读预检期间并未调用 handle.send()，失败属于未发出。
+      return { ok: false, reason: "precheck_failed" };
+    }
+    if (snapshot.archivedAt != null) return { ok: false, reason: "archived" };
+    const pending = handle.pendingPermissions ?? snapshot.pendingPermissions ?? [];
+    if (options?.abortIfPendingPermissions && pending.length > 0) {
+      return { ok: false, reason: "pending_permission" };
+    }
+    const activeTurn = (snapshot as { activeTurn?: unknown }).activeTurn;
+    if (
+      options?.requireIdle &&
+      (snapshot.status === "running" || snapshot.status === "initializing" || activeTurn != null)
+    ) {
+      return { ok: false, reason: "busy" };
+    }
+    return { ok: true };
+  }
+
+  async function dispatchSendImpl(
+    agentId: string,
+    text: string,
+    behavior?: ActiveTurnBehavior,
+  ): Promise<SendResult> {
+    if (!isConnected()) return { ok: false, reason: "not_connected" };
+    const handle = api.agents.ref(agentId);
+    try {
+      await handle.send(text, behavior ? { activeTurnBehavior: behavior } : undefined);
+      return { ok: true };
+    } catch (err) {
+      logError("paseo.send.failed", err, { agentId: idHint(agentId) }, [config.paseoPassword ?? ""]);
+      return { ok: false, reason: sendErrorReason(err) };
+    }
+  }
+
   return {
     isReady(): boolean {
       return isConnected();
+    },
+
+    onConnectionState(listener: (connected: boolean) => void): () => void {
+      let last: boolean | undefined;
+      return daemonClient.subscribeConnectionStatus((state) => {
+        const next = state.status === "connected";
+        if (next === last) return;
+        last = next;
+        listener(next);
+      });
     },
 
     readStatus,
@@ -288,43 +362,40 @@ export function createPaseoPort(
     async connect(): Promise<void> {
       logInfo("paseo.connect.started");
       try {
-        await client.connect();
-        logInfo("paseo.connected", { status: client.getConnectionState().status });
+        await daemonClient.connect();
+        logInfo("paseo.connected", { status: daemonClient.getConnectionState().status });
       } catch (err) {
-        // 只记录，不抛：contribute 里是 void 调用的，未处理 rejection 会打崩插件进程。
-        // 日志里只放 url 与错误，不放密码。
         logError("paseo.connect.failed", err, {}, [config.paseoPassword ?? ""]);
       }
     },
 
     subscribeTimeline(agentId, handler) {
       ensureReady();
-      return client.agents.ref(agentId).timeline.subscribe(handler);
+      return api.agents.ref(agentId).timeline.subscribe(handler);
     },
 
-    async readTimeline(agentId, options) {
+    async readTimeline(agentId, readOpts) {
       ensureReady();
-      return client.agents.ref(agentId).timeline.refetch(options);
+      return api.agents.ref(agentId).timeline.refetch(readOpts);
     },
 
-    /**
-     * 按 workspace 分组：飞书侧先选 workspace 再选会话，与桌面端的层级一致。
-     * 排序按“最近活动”，空 workspace 用 workspace 自己的 activityAt 参与排序。
-     */
     async listWorkspaces(): Promise<WorkspaceSummary[]> {
       ensureReady();
       const [workspaces, agents] = await Promise.all([
-        client.workspaces.list(),
+        api.workspaces.list(),
         listAgentsImpl(),
       ]).catch(() => [null, [] as AgentSummary[]] as const);
       if (workspaces === null) return [];
       const byWorkspace = new Map<string, AgentSummary[]>();
       const orphans: AgentSummary[] = [];
-      for (const agent of agents) {
-        if (agent.workspaceId === null) { orphans.push(agent); continue; }
-        const list = byWorkspace.get(agent.workspaceId);
-        if (list) list.push(agent);
-        else byWorkspace.set(agent.workspaceId, [agent]);
+      for (const a of agents) {
+        if (a.workspaceId === null) {
+          orphans.push(a);
+          continue;
+        }
+        const list = byWorkspace.get(a.workspaceId);
+        if (list) list.push(a);
+        else byWorkspace.set(a.workspaceId, [a]);
       }
       const out: WorkspaceSummary[] = [];
       for (const w of workspaces.entries) {
@@ -338,20 +409,23 @@ export function createPaseoPort(
         });
         byWorkspace.delete(w.id);
       }
-      // daemon 没列到的 workspace id 也不能丢会话：挂一个占位组，用目录名兜底。
       for (const [workspaceId, own] of byWorkspace) {
         out.push({
           id: workspaceId,
           name: own[0]?.cwdLabel ?? workspaceId.slice(0, 12),
           projectName: "",
           agents: own,
-          // daemon 没列这个 workspace，就拿不到目录：让 /shell 退回进程目录，
-          // 而不是猜一个可能不存在的路径。
           directory: null,
         });
       }
       if (orphans.length > 0) {
-        out.push({ id: ORPHAN_WORKSPACE_ID, name: "未归属 workspace", projectName: "", agents: orphans, directory: null });
+        out.push({
+          id: ORPHAN_WORKSPACE_ID,
+          name: "未归属 workspace",
+          projectName: "",
+          agents: orphans,
+          directory: null,
+        });
       }
       const newest = (w: WorkspaceSummary): number =>
         w.agents.reduce((max, a) => Math.max(max, a.lastActivityAt), 0);
@@ -366,91 +440,116 @@ export function createPaseoPort(
 
     async refreshAgent(agentId: string): Promise<AgentSummary | null> {
       ensureReady();
-      const handle = client.agents.ref(agentId);
+      const handle = api.agents.ref(agentId);
       const result = await handle.refresh();
       if (!result) return null;
       return toAgentSummary(result.agent);
     },
 
+    precheckAgent: precheckAgentImpl,
+    dispatchSend: dispatchSendImpl,
+
     async send(
       agentId: string,
       text: string,
       behavior?: ActiveTurnBehavior,
-      options?: SendOptions,
+      sendOpts?: SendOptions,
     ): Promise<SendResult> {
-      if (!isConnected()) return { ok: false, reason: "not_connected" };
-      const handle = client.agents.ref(agentId);
-      let snapshot: PaseoAgent;
-      try {
-        const result = await handle.refresh();
-        if (!result) return { ok: false, reason: "not_found" };
-        snapshot = result.agent;
-      } catch {
-        // refresh 失败说明连通性本身有问题，结果不确定。
-        return { ok: false, reason: "unknown" };
-      }
-      if (snapshot.archivedAt != null) return { ok: false, reason: "archived" };
-      const pending = handle.pendingPermissions ?? snapshot.pendingPermissions ?? [];
-      if (options?.abortIfPendingPermissions && pending.length > 0) {
-        return { ok: false, reason: "pending_permission" };
-      }
-      const activeTurn = (snapshot as { activeTurn?: unknown }).activeTurn;
-      if (
-        options?.requireIdle &&
-        (snapshot.status === "running" || snapshot.status === "initializing" || activeTurn != null)
-      ) {
-        return { ok: false, reason: "busy" };
-      }
-      try {
-        // 只发一次：不确定错误也不重试，避免重复执行。
-        await handle.send(text, behavior ? { activeTurnBehavior: behavior } : undefined);
-        return { ok: true };
-      } catch (err) {
-        logError("paseo.send.failed", err, { agentId: idHint(agentId) }, [config.paseoPassword ?? ""]);
-        return { ok: false, reason: sendErrorReason(err) };
-      }
+      const pre = await precheckAgentImpl(agentId, sendOpts);
+      if (!pre.ok) return pre;
+      return dispatchSendImpl(agentId, text, behavior);
     },
 
     async respondToPermission(
       agentId: string,
       requestId: string,
       response: AgentPermissionResponse,
-    ): Promise<{ ok: true } | { ok: false; reason: "not_pending" | "not_connected" | "failed" }> {
+    ): Promise<RespondPermissionResult> {
       if (!isConnected()) return { ok: false, reason: "not_connected" };
-      const handle = client.agents.ref(agentId);
+      const handle = api.agents.ref(agentId);
       let pending: readonly AgentPermissionRequest[];
       try {
         const result = await handle.refresh();
         if (!result) return { ok: false, reason: "not_pending" };
-        pending = handle.pendingPermissions ?? [];
+        pending = handle.pendingPermissions ?? result.agent.pendingPermissions ?? [];
       } catch (err) {
-        logError("paseo.permission.respond.failed", err, { agentId: idHint(agentId), requestId }, [config.paseoPassword ?? ""]);
-        return { ok: false, reason: "failed" };
+        logError("paseo.permission.respond.failed", err, { agentId: idHint(agentId), requestId }, [
+          config.paseoPassword ?? "",
+        ]);
+        return { ok: false, reason: isConnected() ? "failed" : "not_connected" };
       }
       const request = pending.find((r) => r.id === requestId);
       if (!request) return { ok: false, reason: "not_pending" };
+
+      const supportsOwnedSubscriptions =
+        daemonClient.getLastServerInfoMessage()?.features?.ownedSubscriptions === true;
+
+      if (supportsOwnedSubscriptions) {
+        try {
+          await daemonClient.respondToPermissionAndWait(
+            agentId,
+            requestId,
+            response,
+            permissionWaitTimeoutMs,
+          );
+          return { ok: true };
+        } catch (err) {
+          logError("paseo.permission.respond.failed", err, { agentId: idHint(agentId), requestId }, [
+            config.paseoPassword ?? "",
+          ]);
+          if (!isConnected()) return { ok: false, reason: "unknown" };
+          try {
+            const after = await handle.refresh();
+            if (!after) return { ok: false, reason: "unknown" };
+            const stillPending = (handle.pendingPermissions ?? after.agent.pendingPermissions ?? []).some(
+              (r) => r.id === requestId,
+            );
+            return { ok: false, reason: stillPending ? "failed" : "unconfirmed" };
+          } catch {
+            return { ok: false, reason: "unknown" };
+          }
+        }
+      }
+
+      // 旧版 daemon（不支持 ownedSubscriptions 定向回执）：发应答后短退避核实离开 pending，
+      // 离开时仍只能标 unconfirmed（绝不猜 ok=true）。
       try {
-        // SDK 的 respondToPermission 只把消息写进 socket 就返回，daemon 拒绝时不会抛；
-        // 对异步 provider（OpenCode / Claude plan），pendingPermissions 清理也可能晚于首次立即刷新，
-        // 因此做短退避多次 refresh 确认离开待处理列表。
         await handle.respondToPermission({ requestId, response });
         for (const delayMs of confirmDelays) {
           if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
-          if (!isConnected()) return { ok: false, reason: "failed" };
+          if (!isConnected()) return { ok: false, reason: "unknown" };
           const after = await handle.refresh();
-          if (!after) return { ok: false, reason: "failed" };
-          const stillPending = (handle.pendingPermissions ?? []).some((r) => r.id === requestId);
-          if (!stillPending) return { ok: true };
+          if (!after) return { ok: false, reason: "unknown" };
+          const stillPending = (handle.pendingPermissions ?? after.agent.pendingPermissions ?? []).some(
+            (r) => r.id === requestId,
+          );
+          if (!stillPending) return { ok: false, reason: "unconfirmed" };
         }
         return { ok: false, reason: "failed" };
       } catch (err) {
-        logError("paseo.permission.respond.failed", err, { agentId: idHint(agentId), requestId }, [config.paseoPassword ?? ""]);
-        return { ok: false, reason: "failed" };
+        logError("paseo.permission.respond.failed", err, { agentId: idHint(agentId), requestId }, [
+          config.paseoPassword ?? "",
+        ]);
+        if (!isConnected()) return { ok: false, reason: "unknown" };
+        try {
+          const after = await handle.refresh();
+          if (!after) return { ok: false, reason: "unknown" };
+          const stillPending = (handle.pendingPermissions ?? after.agent.pendingPermissions ?? []).some(
+            (r) => r.id === requestId,
+          );
+          return { ok: false, reason: stillPending ? "failed" : "unconfirmed" };
+        } catch {
+          return { ok: false, reason: "unknown" };
+        }
       }
     },
 
     async close(): Promise<void> {
-      await client.close();
+      try {
+        await api.dispose();
+      } finally {
+        await daemonClient.close();
+      }
     },
   };
 }

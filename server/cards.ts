@@ -701,7 +701,9 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
                 : "已回答"
               : input.outcome === "expired"
                 ? input.detail ?? "卡片已过期"
-                : "已在 Paseo 处理";
+                : input.outcome === "unconfirmed"
+                  ? input.detail ?? "请求已处理，结果待核对"
+                  : "已在 Paseo 处理";
       return {
         schema: SCHEMA,
         header: {
