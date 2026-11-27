@@ -4,7 +4,7 @@ import type {
   NormalizedMessage,
 } from "@larksuite/channel";
 import { z } from "zod";
-import { idHint, logError, logInfo, withMessageLog } from "./log.js";
+import { idHint, logError, logErrorMeta, logInfo, withMessageLog } from "./log.js";
 import type {
   CardResponse,
   FeishuChannel,
@@ -89,7 +89,7 @@ export function createFeishuChannel(
         const result = await channel.send(chatId, { text });
         logInfo("feishu.send.succeeded", { kind: "text", chatId: idHint(chatId), messageId: result.messageId, elapsedMs: Date.now() - started });
       } catch (err) {
-        logError("feishu.send.failed", err, { kind: "text", chatId: idHint(chatId), elapsedMs: Date.now() - started }, [text, config.feishuAppSecret]);
+        logErrorMeta("feishu.send.failed", err, { kind: "text", chatId: idHint(chatId), elapsedMs: Date.now() - started }, [text, config.feishuAppSecret]);
         throw err;
       }
     },
@@ -101,7 +101,7 @@ export function createFeishuChannel(
         logInfo("feishu.send.succeeded", { kind: "card", chatId: idHint(chatId), messageId: result.messageId, elapsedMs: Date.now() - started });
         return result.messageId;
       } catch (err) {
-        logError("feishu.send.failed", err, { kind: "card", chatId: idHint(chatId), elapsedMs: Date.now() - started }, [config.feishuAppSecret]);
+        logErrorMeta("feishu.send.failed", err, { kind: "card", chatId: idHint(chatId), elapsedMs: Date.now() - started }, [config.feishuAppSecret]);
         throw err;
       }
     },
@@ -112,7 +112,7 @@ export function createFeishuChannel(
         await channel.updateCard(messageId, card);
         logInfo("feishu.card.update.succeeded", { messageId, elapsedMs: Date.now() - started });
       } catch (err) {
-        logError("feishu.card.update.failed", err, { messageId, elapsedMs: Date.now() - started }, [config.feishuAppSecret]);
+        logErrorMeta("feishu.card.update.failed", err, { messageId, elapsedMs: Date.now() - started }, [config.feishuAppSecret]);
         throw err;
       }
     },

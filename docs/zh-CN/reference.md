@@ -242,11 +242,11 @@
 | `feishu.policy.rejected` / `feishu.message.rejected` | SDK 策略 / 插件过滤了消息，`reason` 说明原因，用户 ID 只显示末 6 位 |
 | `session.routed` | 消息进入命令或转发分支，例如 `/status` 对应 `action=status` |
 | `session.consume.started` / `session.consume.succeeded` | 开始 / 完成保存消息去重状态；只有 started 时可能卡在状态保存 |
-| `feishu.send.started` / `feishu.send.succeeded` / `feishu.send.failed` | 回复发送开始 / 成功 / 失败，包含耗时和 SDK 提供的错误信息 |
+| `feishu.send.started` / `feishu.send.succeeded` / `feishu.send.failed` | 回复发送开始 / 成功 / 失败；失败日志仅记耗时、错误类型、HTTP 状态、飞书 `apiCode` 与 `requestId`（不记 `data.msg`），排查权限问题请查看 `apiCode` |
 | `feishu.channel.error` / `session.failed` / `startup.failed` | SDK 内部、会话处理或异步启动失败 |
 | `feishu.reconnecting` / `feishu.reconnected` | 飞书长连接正在重连 / 已恢复 |
 
-新增日志以 `[paseo-feishu]` 加单行 JSON 输出。处理消息时，`sourceMessageId` 将命令路由和回复发送关联到同一条输入消息。错误日志提取错误类型、错误码、原因、HTTP 状态、飞书 API 错误码和请求 ID（底层 SDK 提供时），不序列化完整请求、响应或原始事件。已知 App Secret、Paseo 密码、Bearer token 和 URL 查询参数会被脱敏。
+新增日志以 `[paseo-feishu]` 加单行 JSON 输出。处理消息时，`sourceMessageId` 将命令路由和回复发送关联到同一条输入消息。普通错误日志提取错误类型、错误码、原因、HTTP 状态、飞书 `apiCode` 和请求 ID（底层 SDK 提供时），不序列化完整请求、响应或原始事件；所有向飞书发送或更新文字/卡片的失败分支（`feishu.send.failed`、`feishu.card.update.failed` 与 `session.failed` 发送分支）使用元数据模式，刻意省略 `errorMessage`、`causeMessage` 与 `apiMessage`（`data.msg`）以防回显转义/折叠后的用户文本，排查权限等问题请直接查看 `apiCode` 与 `httpStatus`。已知 App Secret、Paseo 密码、Bearer token 和 URL 查询参数会被脱敏。
 
 复现无反馈问题时，私聊发送 `/status`，然后重新运行 `paseo plugin logs paseo-feishu`；此命令返回日志快照，不持续跟随。若有拒绝日志，查看 `reason`；若有 `session.routed`，沿相同 `sourceMessageId` 查看保存状态和发送结果。错误信息来自底层库，分享日志前仍需检查是否含敏感内容。
 
