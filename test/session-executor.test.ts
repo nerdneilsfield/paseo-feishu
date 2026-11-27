@@ -1227,31 +1227,48 @@ describe("session executor acceptance T01-T30 & V4", () => {
   });
 
   it("T26: idle queue directSend busy/pending_permission unshifts+accepted before save, rolls back on save fail, and arms backoff on success", async () => {
-    const s = await createBoundStack({ deps: { advanceBusyBackoffMs: 100 } });
-    await s.session.idle();
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    try {
+      let clock = 100_000;
+      const s = await createBoundStack({
+        deps: { advanceBusyBackoffMs: 100, now: () => clock },
+      });
+      await s.session.idle();
 
-    // Case 1: busy + save fails -> rollback queue & mark delivery rejected
-    s.paseo.sendBehavior = async () => ({ ok: false, reason: "busy" });
-    s.store.saveBehavior = (next) => (next.queue["a1"]?.length ?? 0) === 0;
-    await s.session.handleText(incoming("race-fail", "m-race1"));
-    expect(s.store.state.queue["a1"]).toBeUndefined();
-    expect(s.store.state.deliveries["m-race1"]?.state).toBe("rejected");
-    expect(s.feishu.texts.at(-1)?.text).toContain("状态写盘失败");
+      // Case 1: busy + save fails -> rollback queue & mark delivery rejected
+      s.paseo.sendBehavior = async () => ({ ok: false, reason: "busy" });
+      s.store.saveBehavior = (next) => (next.queue["a1"]?.length ?? 0) === 0;
+      await s.session.handleText(incoming("race-fail", "m-race1"));
+      expect(s.store.state.queue["a1"]).toBeUndefined();
+      expect(s.store.state.deliveries["m-race1"]?.state).toBe("rejected");
+      expect(s.feishu.texts.at(-1)?.text).toContain("状态写盘失败");
 
-    // Case 2: pending_permission + save succeeds -> unshifted at queue[0], accepted, arms 100ms backoff
-    await s.session.idle();
-    s.store.saveBehavior = null;
-    s.paseo.sendBehavior = async () => ({ ok: false, reason: "pending_permission" });
-    await s.session.handleText(incoming("race-ok", "m-race2"));
-    expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["race-ok"]);
-    expect(s.store.state.deliveries["m-race2"]?.state).toBe("accepted");
-    expect(s.feishu.texts.at(-1)?.text).toContain("已排入队首");
+      // Case 2: pending_permission + save succeeds -> unshifted at queue[0], accepted, arms 100ms backoff
+      await s.session.idle();
+      s.store.saveBehavior = null;
+      s.paseo.sendBehavior = async () => ({ ok: false, reason: "pending_permission" });
+      await s.session.handleText(incoming("race-ok", "m-race2"));
+      expect(s.store.state.queue["a1"]?.map((q) => q.text)).toEqual(["race-ok"]);
+      expect(s.store.state.deliveries["m-race2"]?.state).toBe("accepted");
+      expect(s.feishu.texts.at(-1)?.text).toContain("已排入队首");
 
-    // Not immediately resent before backoff expires; clears once permission is resolved & precheck passes
-    expect(s.sends.filter((x) => x.text === "race-ok")).toHaveLength(1);
-    s.paseo.sendBehavior = async () => ({ ok: true });
-    await vi.waitFor(() => expect(s.sends.filter((x) => x.text === "race-ok")).toHaveLength(2));
-    await s.session.close();
+      // Not immediately resent before backoff expires; clears once clock advances and precheck passes
+      expect(s.sends.filter((x) => x.text === "race-ok")).toHaveLength(1);
+      s.paseo.sendBehavior = async () => ({ ok: true });
+      clock = 100_050;
+      await vi.advanceTimersByTimeAsync(50);
+      await s.session.idle();
+      expect(s.sends.filter((x) => x.text === "race-ok")).toHaveLength(1);
+
+      clock = 100_110;
+      await vi.advanceTimersByTimeAsync(110);
+      await s.session.idle();
+      expect(s.sends.filter((x) => x.text === "race-ok")).toHaveLength(2);
+      await s.session.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("T27: desktop approves plan on A while bound switched A->B->A -> TargetOps.followUpWait holds A's queue after switch-back", async () => {
@@ -1940,5 +1957,48 @@ describe("session executor acceptance T01-T30 & V4", () => {
     expect(s2Restart.sends).toHaveLength(0);
     expect(s2Restart.feishu.texts.some((t) => t.text.includes("可能已发出"))).toBe(true);
     await s2Restart.session.close();
+  });
+
+  it("R4-3: tryAdvance reads now() once so wall-clock crossing 1ms boundary during retry never stalls queue", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    try {
+      let baseNow = 10_000;
+      let skewArmed = false;
+      let skewReads = 0;
+      const nowFn = (): number => {
+        if (skewArmed) {
+          skewReads += 1;
+          // 1st read returns 1ms before due (10_049 < 10_050); any subsequent read crosses to 10_050!
+          if (skewReads === 1) return 10_049;
+          return 10_050;
+        }
+        return baseNow;
+      };
+
+      const s = await createBoundStack({
+        deps: { advanceBusyBackoffMs: 50, now: nowFn },
+      });
+      await s.session.idle();
+
+      s.paseo.sendBehavior = async () => ({ ok: false, reason: "pending_permission" });
+      await s.session.handleText(incoming("skew-msg", "m-skew"));
+      // Flush the 5ms timeline readDue timer cleanly while still inside the 50ms busy backoff
+      baseNow = 10_010;
+      await vi.advanceTimersByTimeAsync(10);
+      await s.session.idle();
+      expect(s.sends.filter((x) => x.text === "skew-msg")).toHaveLength(1);
+
+      // Arm 1ms early timer wake skew right before the 50ms retry fires
+      s.paseo.sendBehavior = async () => ({ ok: true });
+      skewArmed = true;
+      await vi.advanceTimersByTimeAsync(50);
+      await s.session.idle();
+
+      expect(s.sends.filter((x) => x.text === "skew-msg")).toHaveLength(2);
+      await s.session.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -459,13 +459,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     followUpTimers.set(ops.agentId, { opId, timer });
   }
 
-  function scheduleAdvanceBackoff(ops: TargetOps, delayMs: number): void {
+  function scheduleAdvanceBackoff(ops: TargetOps, delayMs: number, currentTime = now()): void {
     if (state.closed || executor.isClosing()) return;
-    const due = now() + delayMs;
+    const due = currentTime + delayMs;
     if (due > ops.advanceAfter) ops.advanceAfter = due;
     const prev = advanceTimers.get(ops.agentId);
     if (prev !== undefined) clearTimeout(prev);
-    const waitMs = Math.max(0, ops.advanceAfter - now());
+    const waitMs = delayMs === 0 ? 0 : Math.max(1, ops.advanceAfter - currentTime);
     const timer = setTimeout(() => {
       advanceTimers.delete(ops.agentId);
       executor.post({ type: "advanceRetryDue", agentId: ops.agentId });
@@ -1197,7 +1197,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   function tryAdvance(ctx: StepContext<EffectLabel>): void {
     if (state.closed || ctx.isClosed()) return;
-    if (!canAdvanceQueue(state, now())) {
+    const currentTime = now();
+    if (!canAdvanceQueue(state, currentTime)) {
       // 若仅受 advanceAfter 退避阻塞且尚未挂定时器（例如测试时钟调整或切回唤醒），确保定时唤醒。
       const bound = state.bound;
       if (bound && state.startupDone && state.connected && !state.closed && bound.view === "ready") {
@@ -1208,10 +1209,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           !ops.archived &&
           q &&
           q.length > 0 &&
-          now() < ops.advanceAfter &&
+          currentTime < ops.advanceAfter &&
           !advanceTimers.has(bound.agentId)
         ) {
-          scheduleAdvanceBackoff(ops, Math.max(0, ops.advanceAfter - now()));
+          scheduleAdvanceBackoff(ops, Math.max(1, ops.advanceAfter - currentTime), currentTime);
         }
       }
       return;
@@ -2112,15 +2113,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return;
       }
 
+      const ts = now();
       const queuedItem: QueuedMessage = {
         id: msg.messageId,
         text: msg.text,
         behavior: "steer",
-        at: now(),
+        at: ts,
       };
       const queue = state.persisted.queue[bound.agentId] ?? (state.persisted.queue[bound.agentId] = []);
       queue.push(queuedItem);
-      state.persisted.deliveries[msg.messageId] = { state: "accepted", at: now() };
+      state.persisted.deliveries[msg.messageId] = { state: "accepted", at: ts };
       trimPersistedInMemory(state.persisted);
 
       const saved = await ctx.save();
@@ -3569,15 +3571,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
         // Stage 1: deliveries 结清与退回队首（覆盖 queue 直发与 steer/interrupt 的全部结果，A6）
         if (!sendResult.ok && label.fromQueueModeDirect && !ops.archived && (sendResult.reason === "busy" || sendResult.reason === "pending_permission")) {
+          const ts = now();
           const item: QueuedMessage = {
             id: label.messageId,
             text: label.text,
             behavior: "steer",
-            at: now(),
+            at: ts,
           };
           const q = state.persisted.queue[label.agentId] ?? (state.persisted.queue[label.agentId] = []);
           q.unshift(item);
-          state.persisted.deliveries[label.messageId] = { state: "accepted", at: now() };
+          state.persisted.deliveries[label.messageId] = { state: "accepted", at: ts };
           trimPersistedInMemory(state.persisted);
           const saved = await ctx.save();
           if (ctx.isClosed()) {
@@ -3698,10 +3701,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
         if (!outcome.ok) {
           if (outcome.error instanceof ReadTimeoutError) {
+            const ts = now();
             bound.dirty = true;
-            bound.lastReadAt = now();
+            bound.lastReadAt = ts;
             if (bound.turn && !bound.turn.sealed) {
-              bound.turn.view = { ...bound.turn.view, phase: "处理中", incomplete: true, updatedAt: now() };
+              bound.turn.view = { ...bound.turn.view, phase: "处理中", incomplete: true, updatedAt: ts };
               queueTurnCardWrite(ctx, bound, bound.turn);
             }
             scheduleRead(ctx, bound);
@@ -4243,23 +4247,24 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       }
 
       case "shellResolveCwd": {
+        const ts = now();
         const resolved = outcome.ok
           ? (outcome.value as { cwd?: string; workspaces?: WorkspaceSummary[] })
           : undefined;
         if (resolved?.workspaces) {
           state.workspaceCache = resolved.workspaces;
-          state.workspaceCacheAt = now();
+          state.workspaceCacheAt = ts;
         }
         const cwd = typeof resolved?.cwd === "string" ? resolved.cwd : deps.defaultCwd;
         const risk = describeRisk(label.command);
         if (risk) {
           const pending: PendingShellCommand = {
-            id: `${now().toString(36)}-p${++state.shellSeq}`,
+            id: `${ts.toString(36)}-p${++state.shellSeq}`,
             command: label.command,
             cwd,
             chatId: label.chatId,
             risk,
-            at: now(),
+            at: ts,
           };
           const prevPending = state.persisted.shellPending;
           state.persisted.shellPending = pending;
@@ -4284,7 +4289,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           });
           return;
         }
-        const jobId = `${now().toString(36)}-${++state.shellSeq}`;
+        const jobId = `${ts.toString(36)}-${++state.shellSeq}`;
         const startOpId = ctx.nextOpId();
         if (opRec?.done) opRecords.set(startOpId, { done: opRec.done });
         ctx.effect({
