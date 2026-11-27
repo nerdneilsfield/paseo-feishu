@@ -2690,14 +2690,23 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const bound = state.bound;
     if (!bound || bound.agentId !== event.agentId) return;
 
-    const canAttachToBoundTurn =
+    const snapshotSealedMatches = (turn: TurnCard): boolean => {
+      if (turn.id !== null) return event.turnId === turn.id;
+      if (event.turnId !== null) return false;
+      if (bound.sent !== null && turn.startedSeq < bound.sent.armedAtSeq) return false;
+      return true;
+    };
+
+    const matchesActiveTurn =
       bound.turn !== null &&
-      (!bound.turn.sealed || (bound.turn.sealedBySnapshot === true && !bound.turn.hookEnded));
+      (!bound.turn.sealed
+        ? bound.turn.id === event.turnId || bound.turn.id === null
+        : bound.turn.sealedBySnapshot === true && !bound.turn.hookEnded && snapshotSealedMatches(bound.turn));
 
     let key: string;
     if (event.turnId !== null) {
       key = `${bound.agentId}:${event.turnId}`;
-    } else if (canAttachToBoundTurn) {
+    } else if (matchesActiveTurn) {
       key = `${bound.agentId}:anon:${bound.turn!.startedSeq}`;
     } else {
       return;
@@ -2708,10 +2717,6 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     trimPersistedInMemory(state.persisted);
     if (!(await ctx.save())) state.saveRetryPending = true;
     if (ctx.isClosed()) return;
-
-    const matchesActiveTurn =
-      canAttachToBoundTurn &&
-      (bound.turn!.id === event.turnId || bound.turn!.id === null);
 
     let matchedTurn = matchesActiveTurn ? bound.turn! : null;
     if (matchedTurn) {

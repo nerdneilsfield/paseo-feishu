@@ -342,7 +342,7 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 | --- | --- | --- |
 | T01–T02 | 二审 #1 | **T01**: `[m1, m2]`，`precheck(ok)` 后 `dispatchSend(m1)` 返 `unknown` → 删 `inFlight` 落盘，**绝不重发 `m1`**，`view` 置 `"unknown"` 待快照；**T02**: `m1` `dispatchSend` 在途期间 `hookTurnStarted(t1)` → `hookTurnEnded(t1)` 当步封口 `bound.turn` → `doneSend(m1, ok)` 当步立即推 `m2`。 |
 | T03–T04 | 二审 #2 | `[m1, m2]`，`m1` 进 `inFlight` 在途 → `hookArchived(A)` 只清 `[m2]` 并提示有在途消息；随后 **T03**: `doneSend(ok)` 报受理并提示可能已取消归档；**T04**: `doneSend(rejected/not_connected)` 诚实报告未发出。 |
-| T05–T07 | 二审 #3 | **T05**: `respondToPermissionAndWait` 超时（桌面拒绝不回定向回执）→ `hookPermissionResolved(deny)` 写 `resolved_elsewhere`；**T06**: 超时后二次 `refresh` 消失且无 hook → 写 `unconfirmed` 与中性卡面“请求已处理，结果待核对”；**T07**: 重试 `op2` 期间 `op1` 残留回调晚归不抹 `activeOpId === op2`。 |
+| T05–T07 | 二审 #3 | **T05**: `respondToPermissionAndWait` 超时（桌面拒绝不回定向回执）→ `hookPermissionResolved(deny)` 写 `resolved_elsewhere`；**T06**: 超时后二次 `refresh` 消失且无 hook → 写 `unconfirmed` 与中性卡面“请求已处理，结果待核对”；**T07**: `in_flight` 单操作互斥拦截并发动作，`op1` 失败退回重试 `op2`（`activeOpId === op2`）期间，重复/反向点击、未确定语义的 `hookPermissionResolved` 以及 `op1` 已结清后的残余回调均不覆盖 `activeOpId === op2`。 |
 | T08–T10 | 二审 #4 | `plan` 批准武装 `ops.followUpWait(armedAtSeq=20)` → **T08**: 迟到旧 `hookTurnEnded` / 旧 `hookTurnStarted` 不清等待；**T09**: 到期时断线只清等待标，重连首次快照 `ready` 自动出队；**T10**: 窗口内新发 `queue` 文字排到队尾 `[m1, m2]`。 |
 | T11–T12 | 二审 #5 | **T11**: `r1(in_flight)` 时快照 `[r1]` 不覆写；**T12**: `r1(open)` 切 `B` 再回 `A` 复用同 `RequestRecord` 发新卡与新 token；切走后若 `r1` 先前在 `rotating`，迟到 `doneRequestCardRotate` 覆写 `finalCard` 过期卡面（防交互卡复活）。 |
 | T13 | 二审 #6 | 活回合中 `hookArchived(A)` → 迟到 `timelineEvent(turn_started)` / `hookTurnStarted` 均拦截丢弃，`isBusy` 无活回合。 |

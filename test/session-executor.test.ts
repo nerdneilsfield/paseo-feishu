@@ -2789,4 +2789,126 @@ describe("session executor acceptance T01-T30 & V4", () => {
     expect(s2.feishu.texts[0]!.text).toContain("兜底正文");
     await s2.session.close();
   });
+
+  it("R5-4: snapshot-sealed anonymous turn does not hijack subsequent t2 or post-send anonymous turn_ended, while still allowing un-sent late anonymous finalize", async () => {
+    // Sub-case A (Gemini #2): anonymous turn 1 -> card msg-1 -> disconnect + reconnect idle snapshot seals msg-1 neutrally -> turn 2 ("t2") misses turn_started -> creates msg-2 without overwriting msg-1
+    let nowMs1 = 1_000;
+    const s1 = await createBoundStack({ deps: { timelineReadIntervalMs: 5, cardWriteIntervalMs: 5, now: () => nowMs1 } });
+    await s1.session.idle();
+
+    s1.paseo.readBehavior = async () => page({ agentId: "a1" }, "回合1进度", null, true);
+    nowMs1 = 1_100;
+    s1.session.onTurnStarted("a1", "A1", null);
+    await vi.waitFor(() => expect(s1.feishu.cards).toHaveLength(1));
+    await s1.session.idle();
+    const msg1 = s1.feishu.cards[0]!;
+    expect(JSON.stringify(msg1.card)).toContain("处理中");
+
+    // Disconnect and miss turn 1 hookTurnEnded, then reconnect idle snapshot -> neutral seal on msg-1
+    s1.paseo.ready = false;
+    await s1.session.idle();
+    s1.paseo.readBehavior = async () => page({ agentId: "a1" }, "", null, false);
+    nowMs1 = 1_200;
+    s1.paseo.ready = true;
+    await vi.waitFor(() =>
+      expect(
+        s1.feishu.updates.some((u) => u.messageId === msg1.messageId && JSON.stringify(u.card).includes("已结束（状态待核对）")),
+      ).toBe(true),
+    );
+    await s1.session.idle();
+
+    // Turn 2 misses hookTurnStarted("t2") and only arrives as hookTurnEnded("t2")
+    s1.paseo.readBehavior = async () => page({ agentId: "a1" }, "回合2最终答案", "t2", false);
+    nowMs1 = 1_300;
+    s1.session.onTurnEnded("a1", "A1", "t2", { kind: "completed" });
+    await s1.session.idle();
+
+    expect(
+      s1.feishu.updates
+        .filter((u) => u.messageId === msg1.messageId)
+        .some((u) => JSON.stringify(u.card).includes("回合2最终答案")),
+    ).toBe(false);
+    expect(s1.feishu.cards).toHaveLength(2);
+    expect(JSON.stringify(s1.feishu.cards[1]!.card)).toContain("回合2最终答案");
+    expect(s1.feishu.texts.map((t) => t.text)).toEqual(["A1 · 已完成"]);
+    await s1.session.close();
+
+    // Sub-case B: snapshot-sealed anonymous turn 1 + new user send (bound.sent armed) -> late anonymous hookTurnEnded(null) must NOT overwrite msg-1
+    let nowMs2 = 1_000;
+    const s2 = await createBoundStack({ deps: { timelineReadIntervalMs: 5, cardWriteIntervalMs: 5, now: () => nowMs2 } });
+    await s2.session.idle();
+
+    s2.paseo.readBehavior = async () => page({ agentId: "a1" }, "回合1内容", null, true);
+    nowMs2 = 1_100;
+    s2.session.onTurnStarted("a1", "A1", null);
+    await vi.waitFor(() => expect(s2.feishu.cards).toHaveLength(1));
+    await s2.session.idle();
+    const s2Msg1 = s2.feishu.cards[0]!;
+
+    s2.paseo.ready = false;
+    await s2.session.idle();
+    s2.paseo.readBehavior = async () => page({ agentId: "a1" }, "", null, false);
+    nowMs2 = 1_200;
+    s2.paseo.ready = true;
+    await vi.waitFor(() =>
+      expect(
+        s2.feishu.updates.some((u) => u.messageId === s2Msg1.messageId && JSON.stringify(u.card).includes("已结束（状态待核对）")),
+      ).toBe(true),
+    );
+    await s2.session.idle();
+
+    const updatesBeforeLate = s2.feishu.updates.length;
+    const sendGate = deferred<SendResult>();
+    s2.paseo.sendBehavior = async () => sendGate.promise;
+    const sendPromise = s2.session.handleText(incoming("后续问题", "m-r5-4b"));
+    await vi.waitFor(() => expect(s2.sends.some((x) => x.text === "后续问题")).toBe(true));
+
+    s2.session.onTurnEnded("a1", "A1", null, { kind: "failed", error: { message: "late-anon" } });
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(
+      s2.feishu.updates
+        .slice(updatesBeforeLate)
+        .filter((u) => u.messageId === s2Msg1.messageId)
+        .some((u) => JSON.stringify(u.card).includes("失败") || JSON.stringify(u.card).includes("late-anon")),
+    ).toBe(false);
+    expect(s2.feishu.texts.some((t) => t.text.includes("late-anon"))).toBe(false);
+
+    sendGate.resolve({ ok: true });
+    await sendPromise;
+    await s2.session.close();
+
+    // Sub-case C: snapshot-sealed anonymous turn 1 + NO new send -> late anonymous hookTurnEnded(null) DOES update msg-1 in place
+    let nowMs3 = 1_000;
+    const s3 = await createBoundStack({ deps: { timelineReadIntervalMs: 5, cardWriteIntervalMs: 5, now: () => nowMs3 } });
+    await s3.session.idle();
+
+    s3.paseo.readBehavior = async () => page({ agentId: "a1" }, "匿名进度", null, true);
+    nowMs3 = 1_100;
+    s3.session.onTurnStarted("a1", "A1", null);
+    await vi.waitFor(() => expect(s3.feishu.cards).toHaveLength(1));
+    await s3.session.idle();
+    const s3Msg1 = s3.feishu.cards[0]!;
+
+    s3.paseo.ready = false;
+    await s3.session.idle();
+    s3.paseo.readBehavior = async () => page({ agentId: "a1" }, "", null, false);
+    nowMs3 = 1_200;
+    s3.paseo.ready = true;
+    await vi.waitFor(() =>
+      expect(
+        s3.feishu.updates.some((u) => u.messageId === s3Msg1.messageId && JSON.stringify(u.card).includes("已结束（状态待核对）")),
+      ).toBe(true),
+    );
+    await s3.session.idle();
+
+    s3.session.onTurnEnded("a1", "A1", null, { kind: "failed", error: { message: "anon-fail" } });
+    await s3.session.idle();
+    expect(s3.feishu.cards).toHaveLength(1);
+    expect(
+      s3.feishu.updates.filter((u) => u.messageId === s3Msg1.messageId).some((u) => JSON.stringify(u.card).includes("失败")),
+    ).toBe(true);
+    expect(s3.feishu.texts.map((t) => t.text)).toEqual(["A1 · 失败：anon-fail"]);
+    await s3.session.close();
+  });
 });
