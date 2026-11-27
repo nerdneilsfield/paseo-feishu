@@ -25,7 +25,7 @@
 
 这三个飞书变量已从 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_OWNER_OPEN_ID` 改名为 `PASEO_FEISHU_*` 前缀，不保留旧名兼容。若启动时检测到某个旧名非空且对应新名未设置，插件会直接报错并指明对应新名后保持空载；其余变量名不变。必需变量缺失任何一个（含空字符串）时，插件同样向日志写出缺失的变量名并保持空载：不连接 Paseo，不连接飞书，`paseo plugin ls` 仍显示 `running`。
 
-`PASEO_URL` 只支持 TCP 的 WebSocket 地址。unix socket 不受支持。
+`PASEO_URL` 只支持 TCP 的 WebSocket 地址。unix socket 不受支持。`paseo-plugin.json` 要求目标 Paseo daemon 版本 **`>= 0.8.0`**（该版本起服务端提供持久化 `MessageReceipts` 磁盘回执去重）；在途消息重启幂等重放依赖此能力，插件不做额外协议探测，请勿将 `PASEO_URL` 指向低于 `0.8.0` 的旧版 daemon。
 
 ## 聊天命令
 
@@ -121,7 +121,7 @@
 
 `queue` 不是上游协议里的概念：`activeTurnBehavior` 只有 `interrupt` 和 `steer`，桌面端的排队是它自己的前端内存状态。所以这里的队列由插件管理，并按 agent 持久化在状态文件里，重启不丢。
 
-队列一轮只推一条：每条排队的消息都由一个独立轮次承接，也避免一次塞满 agent。推送采取“只读预检（`precheck`）→ 持久化带稳定 `clientMessageId` 的 `inFlight` → 真正派发（`dispatchSend`，将该稳定 ID 作为 `messageId` 传给 Paseo `MessageReceipts` 磁盘幂等去重）”两步串行推进：预检失败绝不写出队也不写入 `inFlight`；派发返回 `not_connected` 时确定未发出，清理 `inFlight` 并退回队首（若退回写盘也失败，磁盘保留的 `clientMessageId` 仍保证重启时安全恢复）；派发返回 `unknown` 时清理 `inFlight` 且不本地盲目重发（提示用户到 Paseo 核对）；`rejected` / `archived` / `not_found` 时清理 `inFlight` 并提示用户。每个 agent 队列上限 20 条，满了会拒绝并提示，而不是无限堆积。
+推送采取“只读预检（`precheck`）→ 持久化带稳定 `clientMessageId` 的 `inFlight` → 真正派发（`dispatchSend`，将该稳定 ID 作为 `messageId` 传给 Paseo `MessageReceipts` 磁盘幂等去重）”两步串行推进；空闲态 `queue` 直发以及 `steer` / `interrupt` 直发同样在发送前与 `deliveries="claimed"` 一并落盘带有对应 `activeTurnBehavior` 与稳定 `clientMessageId` 的 `inFlight`，因此不论队列出队还是直发在写盘或发送窗口内关闭/崩溃，重启都会安全放回队首并按同 `activeTurnBehavior` 幂等重放（不会静默丢失）：预检失败绝不写出队也不写入 `inFlight`；派发返回 `not_connected` 时确定未发出，清理 `inFlight` 并退回队首（若退回写盘也失败，磁盘保留的 `clientMessageId` 仍保证重启时安全恢复）；派发返回 `unknown` 时清理 `inFlight` 且不本地盲目重发（提示用户到 Paseo 核对）；`rejected` / `archived` / `not_found` 时清理 `inFlight` 并提示用户。每个 agent 队列上限 20 条，满了会拒绝并提示，而不是无限堆积。
 
 入队、`/queue clear`、`/behavior` 切换与绑定切换均在关键状态写盘成功后再向用户确认；若写盘失败则回滚内存状态并明确提示失败，绝不谎报已排队、已清空或已切换。
 
@@ -133,7 +133,7 @@
 
 默认工作目录是当前绑定会话的 workspace 目录；没有绑定、或 daemon 没给出目录时退回插件进程目录。命令本身不受目录限制，`cd` 到哪都行——只要 daemon 那个用户有权限。
 
-**先启动，结果后到。** 命令 detach 成独立进程组，插件立刻回一条"已启动"，结束时把结果作为卡片发回来。日志和退出码都写在文件里（`$STATE_FILE` 同级的 `jobs/` 目录），所以插件重启后仍能判断任务是死是活、并补发没推过的结果。这条是刻意的：`/shell systemctl restart paseo` 会把插件自己一起带走，结果只能在重启后补上。
+**先落盘，再启动，结果后到。** 在真正 `spawn` 子进程前，插件会先把包含 `jobId`、`cwd`、`command` 与 `logPath` 的 `status: "starting"` 任务记录原子写入状态文件（写盘失败则回滚且绝不 `spawn`）。随后命令 detach 成独立进程组，子 shell 首行即原子写出 `${id}.pid`（宿主在 `spawn` 后亦原子补写），日志和退出码都写在文件里（`$STATE_FILE` 同级的 `jobs/` 目录），结束时把结果作为卡片发回来。重启时，启动阶段会对仍为 `starting` 的记录依次按 `.exit` → `.pid` → `.log` 探测找回（或对未找到日志/PID 的记录标注已结束并提示到宿主机核对）；注意从 OS `exec` 子 shell 到执行首行写出 `${id}.pid` 之间存在极短窗口——若插件恰在此窗口外侧失联、重启时仅找到预先打开的 `.log` 而尚未见 `.pid`，仍可用 `/shell log <id>` 读出日志并在后续轮询补齐 PID，但在此前调用 `/shell kill <id>` 会明确提示“尚未记录到 PID，请到宿主机核对”，绝不谎报已终止。这条机制是刻意的：`/shell systemctl restart paseo` 会把插件自己一起带走，结果只能在重启后补上。
 
 轮询只在有未结束的任务时进行，每 2 秒一次；没有任务在跑时不占任何定时器。
 
@@ -216,9 +216,9 @@
 | `notified` | 已发送通知的幂等键 | 最近插入的 500 条 |
 | `decidedPermissions` | 已处理的权限/提问请求 ID 及结果（`allow`、`deny`、`answered`、`resolved_elsewhere`、`unconfirmed`） | 最近插入的 500 条 |
 | `queue` | 按 agentId 分组的排队消息 FIFO 队列 | 每个 agent 20 条 |
-| `inFlight` | 按 agentId 分组的在途排队消息（携带稳定 `clientMessageId` 供 Paseo `MessageReceipts` 幂等去重） | 每个 agent 至多 1 条 |
+| `inFlight` | 按 agentId 分组的在途发送（统一覆盖队列出队与直发，携带稳定 `clientMessageId` 及归一化 `behavior` 供重启幂等重放） | 每个 agent 至多 1 条 |
 | `sendBehavior` | 忙时发送方式（`queue`、`steer`、`interrupt`） | 1 项 |
-| `shellJobs` | 持久化跟进的后台 `/shell` 任务列表 | 按需保留任务记录 |
+| `shellJobs` | 持久化跟进的后台 `/shell` 任务列表（`spawn` 前先写 `starting` 占位，`spawn` 后补写 `pid` 与 `running`） | 按需保留任务记录 |
 | `shellPending` | 等待二次确认的危险 `/shell` 命令（含创建时 `cwd` 与过期时间） | 至多 1 条 |
 
 状态文件不保存对话内容、密码或 App Secret。
@@ -254,14 +254,16 @@
 
 - 插件启动时先非阻塞发起 Paseo 连接，随后加载状态文件；进入串行执行器后，以 `startup` 作为队列首事件执行启动门禁（`startupDone` 置位前不处理来信、不出队）：将持久化的 `inFlight` 中带稳定 `clientMessageId` 的条目放回队首交由 Paseo `MessageReceipts` 幂等重放（已完成的不再重复执行，服务端处于 `pending` 不确定的返回 `agent_request_outcome_unknown` 清理并提示核对，未到达的正常发出），而对不带 `clientMessageId` 的旧版残留 `inFlight` 条目做清理而不重发并提示用户到 Paseo 核对。完成恢复后再启动飞书长连接。Paseo 连接失败只写日志，飞书照常启动；连接由 SDK 自动重连，连上之前消息会收到“Paseo 未连接，消息未发送”。
 - 状态文件读取失败（含文件损坏）时，飞书长连接不会启动，插件保持空载。
-- 插件停止时并行停止飞书长连接与后端清理，且后端严格按顺序关闭：先向串行执行器投递 `close` 收尾事件（停收新事件、丢弃停机阶段步骤产生的未派发效果与定时器、以关闭提示释放所有未完成文字与卡片回调并完成当前步骤收尾），再调用 `paseo.close()`（先 `api.dispose()` 后 `daemonClient.close()`）。停止预算约 4 秒，超时则被宿主强制结束。
+- 插件停止时，`index.server.ts` 同步返回遵循 `PluginCleanup` 的 `() => Promise<void>` 清理 Promise 给 Paseo 宿主（`plugin-process.ts` 在停机时等待该 Promise，并受宿主软停机超时约束）；清理期间并行执行 `channel.stop()` 与严格串行的后端收尾：即使此时仍处于启动加载阶段，也会等待会话创建就绪后再顺序调用 `session.close()` 与 `paseo.close()`（先 `api.dispose()` 后 `daemonClient.close()`）。`session.close()` 本身不等待任何外部 I/O（包括 `shell.start`），立即释放定时器并结清所有未完成文字与卡片回调。
 - 插件不会创建、归档、分离或停止任何 agent，停止插件也不影响正在运行的 agent。
 
 ## 已知限制
 
+- 依赖目标 Paseo daemon 版本 **`>= 0.8.0`**（`paseo-plugin.json` 已声明该下限）所提供的持久化 `MessageReceipts` 磁盘回执去重；因上游 `ServerInfo.features` 无单独能力位，插件不做运行时版本探测，不应将 `PASEO_URL` 指向低于 `0.8.0` 的旧版 daemon（否则在途发送断线重启重放可能重复执行）。
 - 仅支持一个 daemon、一个飞书机器人、一个授权用户，仅私聊。
 - 仅支持文字消息输入。
-- Paseo 断开期间新发的消息不自动入队、不补发（断线前已持久化在 `queue` 中的消息仍保留，重连后恢复推进）。
+- Paseo 断开期间新发的消息不自动入队、不补发（断线前已持久化在 `queue` / `inFlight` 中的消息仍保留，重连后恢复推进）。
+- `/shell` 任务虽然在 `spawn` 前先落盘 `starting` 记录且子 shell 首行原子写 `${id}.pid`，但在 OS `exec` 至首行写出 `${id}.pid` 的极短窗口内若宿主侧同时故障，重启时可能暂时只找回 `.log`；此时 `/shell kill` 会明确拒绝并提示到宿主机核对，直到轮询拿到 `.pid` 或 `.exit`。
 - 通知发送失败不重试。
 - 去重与幂等记录各保留最近插入的 500 条。
 - 上游边界一（跨端竞争，无原子空闲直发）：Paseo 没有“仅当空闲时才发送”的原子发送接口，`precheck` 看到空闲后到 `handle.send()` 落到 daemon 之间，其他客户端（例如桌面端）可能同时开启新轮次，插件只能做最大努力预检而无法跨端互斥。

@@ -46,8 +46,9 @@ Plan status: implemented-v4（第四版·实施版，2026-11-26；已完整吸�
 ## 4. 两层状态模型
 
 ### 4.1 持久化状态 `PersistedState`（`contracts.ts` / `store.ts`）
-在现有 `version: 1` 格式上向后兼容地新增两项：
-- `inFlight: Record<string, PersistedInFlight>`（`QueuedMessage & { clientMessageId?: string }`，`.optional()`，加载旧文件补 `{}`，不改 `version`；写入带稳定 `clientMessageId` 供 Paseo `MessageReceipts` 幂等去重）；
+在现有 `version: 1` 格式上向后兼容地新增与扩展：
+- `inFlight: Record<string, PersistedInFlight>`（`QueuedMessage & { clientMessageId?: string }`，`.optional()`，加载旧文件补 `{}`，不改 `version`；覆盖队列出队与直发两条路径，写入带稳定 `clientMessageId` 与归一化 `behavior` 供 Paseo `MessageReceipts` 幂等重放）；
+- `shellJobs[].status?: "starting" | "running"`（spawn 前预落盘 `starting`，spawn 后补写 `pid` 与 `running`，结束后省略）；
 - `decidedPermissions[reqId].decision` 新增 `"unconfirmed"` 枚举值。
 
 ### 4.2 第一层状态：`TargetOps`（按 `agentId`）与唯一 `RequestRecord`（按 `requestId`）
@@ -333,6 +334,8 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 | **2. Paseo 发送无 `unarchive: false`**（`agent-prompt.ts:413`） | 写入 `inFlight` 后到 `handle.send()` 抵达之间若发生归档，daemon 会自动取消归档并执行。 | 归档时有在途消息提示：“注：有 1 条消息在归档前已开始发送，结果将在返回后告知（若已被 Paseo 受理，该会话可能已自动取消归档）。”`doneSend(ok)` 后告知：“归档前已在途的消息已被 Paseo 受理（该会话可能已自动取消归档），请到 Paseo 核对。” |
 | **3. 桌面端批准与 `followUpPrompt` 启动之间**（`agent-manager.ts:4058`、`permission-response.ts:36`） | 桌面端批准 `plan`/`question` 无发往插件的定向回执，且 `startAgentRun` 无 1500ms 启动完成上限保证；超过 1500ms 窗口的极慢冷启动仅能依赖下次 `precheck` 时服务端已登记运行。 | 用户文档注明：“桌面端刚批准计划后若后续 `followUpPrompt` 极慢冷启动超过等待窗口，无论是否切换会话，排队续发都可能与后续回合交错。” |
 | **4. OpenCode 事件仅带 `behavior` 无答案摘要**（`opencode/v2/permissions.ts:22-30`） | 飞书提交 OpenCode 表单答案 A 与桌面端并发提交不同答案 B 且领域事件（仅含 `behavior: "allow"`）早于定向回执到达时，无定向回执无法区分答案内容，飞书统一写入中性 `unconfirmed`（不猜写具体答案）。 | 文档与交互提示标注：“若同时在飞书与 Paseo 桌面端应答同一提问且未获定向确认回执，飞书卡片仅显示“请求已处理，结果待核对”，最终提交内容以 Paseo 界面记录为准。” |
+| **5. Paseo `MessageReceipts` 版本前置依赖**（`paseo-plugin.json`、`packages/server/src/server/message-receipts/index.ts`） | `ServerInfo.features` 无单独去重能力位，`paseo-plugin.json` 已要求 `paseo >= 0.8.0`（v0.8.0 起具备磁盘回执）；插件不做运行时探测，若 `PASEO_URL` 连向低于 `0.8.0` 的旧 daemon，断线重启重放仍可能重复执行。 | 文档（中/英 `reference.md`）明确要求目标 daemon `>= 0.8.0` 并写明不做额外探测。 |
+| **6. `/shell` OS `exec` 至首行 `.pid` 落盘的极短窗口**（`server/shell.ts`、`server/session.ts`） | `starting` 与 `logPath` 已在 `spawn` 前落盘，但从 OS `exec` 到子 shell 首行原子写入 `${id}.pid` 存在微秒级窗口；若此时恰遇关停或写盘失败，重启暂只能凭 `.log` 找回，直到轮询拿到 `.pid` 或 `.exit`。 | 文档写明窗口；未拿到 `pid` 时 `/shell kill` 明确提示“尚未记录到 PID，请到宿主机核对”，不谎报已终止。 |
 
 ---
 
@@ -400,3 +403,8 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 | B1（Gemini） | `donePrecheckSend` 复核 `isBusy` 时未排除自身 `writeSlot(opId)` 会恒忙 | `isBusy` 增加 `{ ignoreWriteOpId }` 参数并在 `donePrecheckSend` 传入 `opId`（§6.3, `V4-B1`）。 |
 | B2（Gemini） | `hookTurnEnded` 极速空闲回合在已封口 `TurnCard` 留存时仍判 `bound.turn === null` | 放宽为 `(!bound.turn || bound.turn.sealed)`（§6.6, `V4-B2`）。 |
 | B3（Gemini） | 非当前绑定且尚未发卡的已追踪 agent 收 `hookPermissionResolved` 需照常记账与评估等待 | 无 `rec` 时写入 `decidedPermissions` 并调用 `shouldArmFollowUpWait`（§6.5.3, `V4-B3`）。 |
+
+### 第五–六轮（交付前后复审）处理摘要
+- **稳定 `messageId` 去重与直发统一入 `inFlight`**（`47d9e52`、`6b8a12d`）：利用 Paseo v0.8.0+ 磁盘持久化 `MessageReceipts`（无 TTL、校验 `activeTurnBehavior` 指纹），移除异步 `unsent`/`sendDispatched`，并将队列出队、空闲 `queue` 直发与 `steer`/`interrupt` 直发统一在发送前写入带稳定 `clientMessageId` 的 `inFlight`；无单独协议探测并在文档写明 `paseo >= 0.8.0` 依赖（`R5-1`, `R6-2`）。
+- **无卡回合与匿名回合收敛**（`6534bb8`、`26248e5`）：`seal_on_idle` 在无卡回合也补发中性终卡并支持建卡失败文本兜底；匿名回合经快照中性封口后不再误匹配后续 `t2` 或新发送后的迟到 `hookTurnEnded(null)`（`R5-3`, `R5-4`）。
+- **`/shell` 预落盘 `starting`、非阻塞关闭与宿主等待清理 Promise**（`16bb49e`、`index.server.ts`）：spawn 前落盘 `starting`（`logPath`）、子 shell 首行写 `.pid`、重启按 `.exit`/`.pid`/`.log` 找回、无 PID 时 `/shell kill` 诚实拒杀、`case "close"` 绝不等待 `shell.start`；`index.server.ts` 返回 `() => Promise<void>` 清理函数供 Paseo 宿主等待停机顺序完成（`R6-1`, `R4-1a`, `startup.test.ts`）。

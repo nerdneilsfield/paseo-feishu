@@ -27,7 +27,7 @@ After changing `PASEO_FEISHU_OWNER_OPEN_ID`, check the last 6 characters of `own
 
 Those three Feishu variables were renamed from `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, and `FEISHU_OWNER_OPEN_ID` to the `PASEO_FEISHU_*` prefix with no legacy compatibility fallback. If startup detects a non-empty legacy name whose new `PASEO_FEISHU_*` name is unset, it throws an error listing the required rename and stays idle; all other variable names are unchanged. If any required variable is missing or empty, the plugin logs the missing names and stays idle (neither Paseo nor Feishu/Lark connects, while `paseo plugin ls` still shows `running`).
 
-`PASEO_URL` accepts only a TCP WebSocket address. Unix sockets are not supported.
+`PASEO_URL` accepts only a TCP WebSocket address. Unix sockets are not supported. `paseo-plugin.json` requires Paseo **`>= 0.8.0`** (which provides disk-persisted `MessageReceipts` deduplication); restart idempotency relies on `MessageReceipts` with no separate runtime capability probe, so do not point `PASEO_URL` at an older daemon below `0.8.0`.
 
 ## Chat commands
 
@@ -123,7 +123,7 @@ The card header turns orange when any part is degraded: unreadable daemon state,
 
 `queue` is not part of the upstream protocol: `activeTurnBehavior` only has `interrupt` and `steer`, and the desktop app's queue is its own in-memory frontend state. So the plugin owns this queue and persists it per agent in the state file, surviving a restart.
 
-One message leaves the queue per turn: each queued message gets its own turn, and the agent is never flooded. Flushing runs as a serialized two-step pipeline (`precheck` -> persist `inFlight` with stable `clientMessageId` -> `dispatchSend`, passing that stable `messageId` to Paseo's disk-persisted `MessageReceipts` deduplication): read-only precheck failures never dequeue or write `inFlight`; `not_connected` clears `inFlight` back to the queue head (and even if rollback save fails, `clientMessageId` enables safe idempotent recovery on restart); `unknown` clears `inFlight` without blind retry (prompting the user to check Paseo); and `rejected` / `archived` / `not_found` clears `inFlight` with a user notice. Each agent is capped at 20 queued messages; a full queue is refused with a message rather than growing without bound.
+One message leaves the queue per turn: each queued message gets its own turn, and the agent is never flooded. Both queue flushes (`precheck` -> persist `inFlight` with stable `clientMessageId` -> `dispatchSend`) and direct sends (idle `queue` sends as well as `steer`/`interrupt` sends, persisting `inFlight` alongside `deliveries="claimed"` with a normalized `activeTurnBehavior` and stable `clientMessageId`) share the same durable `inFlight` + Paseo `MessageReceipts` idempotency path, so closing or crashing during a save or dispatch window recovers safely on restart without silent loss: read-only precheck failures never dequeue or write `inFlight`; `not_connected` clears `inFlight` back to the queue head (and even if rollback save fails, `clientMessageId` enables safe idempotent recovery on restart); `unknown` clears `inFlight` without blind retry (prompting the user to check Paseo); and `rejected` / `archived` / `not_found` clears `inFlight` with a user notice. Each agent is capped at 20 queued messages; a full queue is refused with a message rather than growing without bound.
 
 Queue insertion, `/queue clear`, `/behavior` switches, and session switches report success only after durable disk persistence succeeds; if `save()` fails, in-memory state rolls back and the bot explicitly reports failure rather than falsely confirming.
 
@@ -135,7 +135,7 @@ It uses the `$SHELL` the daemon inherited (falling back to `/bin/sh`), not a har
 
 The default working directory is the bound session's workspace directory; with no binding, or when the daemon does not report a directory, it falls back to the plugin's process directory. The command itself is not confined to that directory — `cd` anywhere the daemon's user can reach.
 
-**Started first, result later.** The command is detached into its own process group. The plugin answers "已启动" (started) immediately and sends the result as a card when the job ends. Both the log and the exit code are written to files (in a `jobs/` directory next to `$STATE_FILE`), so a plugin restart can still tell whether a job is alive and deliver any result that was never pushed. This is deliberate: `/shell systemctl restart paseo` takes the plugin down with it, and the result can only arrive after the restart.
+**Persisted before start, result later.** Before spawning a child process, the plugin atomically persists a `status: "starting"` record containing `jobId`, `cwd`, `command`, and `logPath` (if saving fails, it rolls back and never spawns). The command then detaches into its own process group, the subshell atomically writes `${id}.pid` on its first line (with an atomic host fallback write after `spawn`), and both the log and exit code are written to files (in a `jobs/` directory next to `$STATE_FILE`). On restart, startup probes lingering `starting` records against `.exit` -> `.pid` -> `.log` to recover running/finished jobs or warn the user; in the tiny window between OS `exec` and the subshell's first line writing `.pid`, a restart that finds only `.log` recovers log viewing via `/shell log <id>` and fills `pid` on subsequent polls, while `/shell kill <id>` refuses without falsely reporting success when `pid` is still unknown. This is deliberate: `/shell systemctl restart paseo` takes the plugin down with it, and the result can only arrive after the restart.
 
 Polling runs only while a job is unfinished, once every two seconds; with nothing running it holds no timer.
 
@@ -218,9 +218,9 @@ The default path is `~/.paseo/plugins-data/paseo-feishu/state.json`, with mode `
 | `notified` | Idempotency keys of sent notifications | Last 500 inserted |
 | `decidedPermissions` | Handled permission/question request IDs with a result: `allow`, `deny`, `answered`, `resolved_elsewhere`, or `unconfirmed` | Last 500 inserted |
 | `queue` | Per-agent FIFO queue of messages waiting for turn completion | 20 per agent |
-| `inFlight` | Per-agent currently dispatching queue head (persisted with stable `clientMessageId` for Paseo `MessageReceipts` idempotency) | At most 1 per agent |
+| `inFlight` | Per-agent currently dispatching send (covers both queue flushes and direct sends with stable `clientMessageId` and normalized `behavior` for Paseo `MessageReceipts` idempotency) | At most 1 per agent |
 | `sendBehavior` | Busy-time dispatch behavior (`queue`, `steer`, or `interrupt`) | 1 value |
-| `shellJobs` | Persisted detached `/shell` background job records | Active/recent job records |
+| `shellJobs` | Persisted detached `/shell` background job records (`starting` pre-persisted before `spawn`, backfilled with `pid`/`running` after `spawn`) | Active/recent job records |
 | `shellPending` | Pending dangerous `/shell` confirmation (locking creation-time `cwd` and expiration) | At most 1 entry |
 
 The file does not store conversation content, passwords, or the App Secret.
@@ -256,14 +256,16 @@ To investigate a missing reply, send `/status` in private chat, then rerun `pase
 
 - At startup, the plugin initiates the Paseo connection without waiting for it, loads the state file, and boots the serial executor with `startup` placed at the head of its event queue. Under the `startupDone` gate (blocking inbound handling and queue advances until startup finishes), any persisted `inFlight` entry carrying a stable `clientMessageId` is safely restored to `queue[0]` to replay idempotently against Paseo `MessageReceipts` (completed receipts short-circuit without re-execution, pending receipts return `agent_request_outcome_unknown` -> `unknown` notice, and unreceived messages send normally), while legacy/unmarked `inFlight` entries without `clientMessageId` are cleared without resending alongside a notice asking the user to check Paseo; only then does `channel.start` open the Feishu/Lark long connection. A Paseo connection failure is only logged and still allows the Feishu/Lark connection to start; the SDK reconnects automatically, and messages arriving before connection receive "Paseo 未连接，消息未发送".
 - If loading the state file fails, including when the file is corrupt, the Feishu/Lark connection does not start and the plugin stays idle.
-- When the plugin stops, it runs `channel.stop()` in parallel with ordered backend teardown: `session.close()` enqueues a closing `close` event into the serial executor (dropping queued events, discarding post-close timers and newly registered undispatched effects, clearing listeners, and resolving pending card/text callbacks with shutdown feedback) before `paseo.close()` (`api.dispose()` then `daemonClient.close()`). The host enforces its stop deadline.
+- When stopping, `index.server.ts` returns an async `PluginCleanup` (`() => Promise<void>`) awaited by the Paseo host (`plugin-process.ts` within the host shutdown timeout), running `channel.stop()` in parallel with ordered backend teardown: even if cleanup runs during initial startup, it awaits `sessionReady` before running `session.close()` and then `paseo.close()` (`api.dispose()` then `daemonClient.close()`). `session.close()` itself never awaits external I/O (including `shell.start`), immediately clearing timers and settling pending text/card callbacks with shutdown feedback.
 - The plugin never creates, archives, detaches, or stops an agent. Stopping the plugin does not affect running agents.
 
 ## Known limits
 
+- Requires Paseo daemon **`>= 0.8.0`** (declared in `paseo-plugin.json`) for durable disk-backed `MessageReceipts` deduplication; because `ServerInfo.features` does not expose a separate capability flag, the plugin performs no runtime version probe and must not be pointed via `PASEO_URL` at a daemon older than `0.8.0` (where restart replay could re-execute an in-flight prompt).
 - One daemon, one bot, one authorized user, private chat only.
 - Text input only.
-- Messages sent while Paseo is disconnected are neither queued nor resent (existing persisted `queue` items stay intact and resume after reconnect).
+- Messages sent while Paseo is disconnected are neither queued nor resent (existing persisted `queue` / `inFlight` items stay intact and resume after reconnect).
+- Although `/shell` pre-persists a `starting` record before `spawn` and atomically writes `${id}.pid` on the subshell's first line, a crash/shutdown right between OS `exec` and the `.pid` write can leave only `.log` briefly on restart; `/shell kill` refuses honestly with host-verification instructions until polling observes `.pid` or `.exit`.
 - Failed notifications are not retried.
 - Deduplication and idempotency records keep the newest 500 entries each.
 - Upstream limit 1 (no cross-client atomic send-if-idle): Paseo provides no atomic "send only if idle" operation; between read-only `precheck` seeing idle and `handle.send()` reaching the daemon, another client (such as Paseo Desktop) can start a turn concurrently.
