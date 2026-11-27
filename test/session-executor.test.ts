@@ -3334,8 +3334,9 @@ describe("session executor acceptance T01-T30 & V4", () => {
       await sRestart3.session.close();
     }
 
-    // Sub-case C: startupDirectNotice sendText fails -> inFlight still cleared, error logs excerpt, queue/steer/interrupt are NOT blocked
+    // Sub-case C: startupDirectNotice sendText fails -> inFlight still cleared, error logs only metadata (no raw user text), queue/steer/interrupt are NOT blocked
     {
+      const secretText = "urgent-stop ghp_1234567890secretPAT";
       const initFail = emptyState();
       initFail.binding = {
         chatId: CHAT,
@@ -3348,7 +3349,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
       };
       initFail.inFlight["a1"] = {
         id: "m-r7-2-fail",
-        text: "urgent-stop",
+        text: secretText,
         behavior: "interrupt",
         at: 100,
         clientMessageId: "m-r7-2-fail",
@@ -3370,7 +3371,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
             const orig = feishu.sendText.bind(feishu);
             feishu.sendText = async (chatId, text) => {
               if (text.includes("重启前的打断/插话消息")) {
-                throw new Error("feishu temporary error");
+                throw new Error(`feishu temporary error: ${text}`);
               }
               return orig(chatId, text);
             };
@@ -3380,7 +3381,21 @@ describe("session executor acceptance T01-T30 & V4", () => {
 
         expect(sFail.store.state.inFlight["a1"]).toBeUndefined();
         expect(sFail.store.state.deliveries["m-r7-2-fail"]?.state).toBe("unknown");
-        expect(errSpy.mock.calls.some((args) => String(args[0]).includes("urgent-stop"))).toBe(true);
+        const errLines = errSpy.mock.calls.map((args) => args.map(String).join(" "));
+        expect(
+          errLines.some(
+            (line) =>
+              line.includes("startupDirectNotice") &&
+              line.includes("m-r7-2-fail") &&
+              line.includes("a1") &&
+              line.includes(`"textLength":${secretText.length}`),
+          ),
+        ).toBe(true);
+        expect(
+          errLines.some(
+            (line) => line.includes("urgent-stop") || line.includes("ghp_1234567890secretPAT"),
+          ),
+        ).toBe(false);
         await vi.waitFor(() =>
           expect(sFail.sends.some((x) => x.text === "queued-after-fail")).toBe(true),
         );
