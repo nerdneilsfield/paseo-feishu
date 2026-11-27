@@ -19,6 +19,7 @@ import type {
   SendResult,
   SessionController,
   SessionDeps,
+  ShellJob,
   StatusSnapshot,
   Store,
   TimelineEvent,
@@ -2588,5 +2589,124 @@ describe("session executor acceptance T01-T30 & V4", () => {
     expect(s2Restart.feishu.texts.some((t) => t.text.includes("发送结果不确定"))).toBe(true);
     expect(s2Restart.store.state.inFlight["a1"]).toBeUndefined();
     await s2Restart.session.close();
+  });
+
+  it("R5-2: close() drains in-flight and dropped shellStart jobs to persisted shellJobs so restart keeps /shell log & kill working", async () => {
+    // Sub-case A: dangerous /shell confirmed -> shell.start is in flight when close() begins -> waits & persists job
+    const s = await createBoundStack();
+    await s.session.idle();
+    await s.session.handleText(incoming("/shell rm -rf tmp", "sh-r5-2a"));
+    const confirmId = s.store.state.shellPending!.id;
+
+    const startEntered = deferred<void>();
+    const startGate = deferred<ShellJob>();
+    s.shell.start = async () => {
+      startEntered.resolve();
+      return startGate.promise;
+    };
+
+    const pConfirm = s.session.handleCardAction({
+      messageId: "c-r5-2a",
+      chatId: CHAT,
+      action: { action: "shell_confirm", id: confirmId },
+    });
+    await startEntered.promise;
+
+    const closing = s.session.close();
+    startGate.resolve({
+      id: "job-r5-2a",
+      command: "rm -rf tmp",
+      cwd: "/tmp/ws-a1",
+      chatId: CHAT,
+      startedAt: 100,
+      endedAt: null,
+      exitCode: null,
+      pid: 99123,
+      logPath: "/tmp/job-r5-2a.log",
+      notified: false,
+    });
+    await closing;
+    await pConfirm;
+
+    expect(s.store.state.shellJobs).toHaveLength(1);
+    expect(s.store.state.shellJobs[0]).toMatchObject({
+      id: "job-r5-2a",
+      pid: 99123,
+      logPath: "/tmp/job-r5-2a.log",
+    });
+
+    const sReopen = await createBoundStack({ persisted: s.store.state });
+    sReopen.shell.exit = { code: null, output: "r5-2-log-tail" };
+    const killedJobs: ShellJob[] = [];
+    sReopen.shell.kill = async (job) => {
+      killedJobs.push(job);
+      sReopen.shell.killed.push(job.id);
+    };
+    await sReopen.session.handleText(incoming("/shell log job-r5-2a", "sh-log-r52"));
+    await sReopen.session.idle();
+    expect(
+      sReopen.feishu.cards.some((c) => JSON.stringify(c.card).includes("r5-2-log-tail")),
+    ).toBe(true);
+
+    sReopen.shell.exit = null;
+    await sReopen.session.handleText(incoming("/shell kill job-r5-2a", "sh-kill-r52"));
+    await sReopen.session.idle();
+    expect(killedJobs.map((j) => j.pid)).toEqual([99123]);
+    await sReopen.session.close();
+
+    // Sub-case B: plain /shell sleep 10 resolves effectDone(shellStart) while another step holds executor -> close() drops queued effectDone -> still persisted!
+    const s2 = await createBoundStack();
+    await s2.session.idle();
+    const s2StartEntered = deferred<void>();
+    const s2StartGate = deferred<ShellJob>();
+    s2.shell.start = async () => {
+      s2StartEntered.resolve();
+      return s2StartGate.promise;
+    };
+    const pPlain = s2.session.handleText(incoming("/shell sleep 10", "sh-r5-2b"));
+    await s2StartEntered.promise;
+
+    // Hold another step in ctx.save() so effectDone(shellStart) queues behind it and gets dropped by close()
+    const saveHoldEntered = deferred<void>();
+    const saveHoldGate = deferred<boolean>();
+    s2.store.saveBehavior = (next) => {
+      if (next.sendBehavior === "steer") {
+        saveHoldEntered.resolve();
+        return saveHoldGate.promise;
+      }
+      return true;
+    };
+    const pHold = s2.session.handleText(incoming("/behavior steer", "sh-hold-r52"));
+    await saveHoldEntered.promise;
+
+    // Resolve shell.start while executor is still blocked inside /behavior steer save -> effectDone(shellStart) sits in queue
+    s2StartGate.resolve({
+      id: "job-r5-2b",
+      command: "sleep 10",
+      cwd: "/tmp/ws-a1",
+      chatId: CHAT,
+      startedAt: 200,
+      endedAt: null,
+      exitCode: null,
+      pid: 88456,
+      logPath: "/tmp/job-r5-2b.log",
+      notified: false,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Prevent spurious follow-up save failure while closing
+    s2.store.saveBehavior = null;
+    const closing2 = s2.session.close();
+    saveHoldGate.resolve(true);
+    await closing2;
+    await pPlain;
+    await pHold;
+
+    expect(s2.store.state.shellJobs).toHaveLength(1);
+    expect(s2.store.state.shellJobs[0]).toMatchObject({
+      id: "job-r5-2b",
+      pid: 88456,
+      logPath: "/tmp/job-r5-2b.log",
+    });
   });
 });
