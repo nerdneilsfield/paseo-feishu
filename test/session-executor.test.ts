@@ -2001,4 +2001,83 @@ describe("session executor acceptance T01-T30 & V4", () => {
       vi.useRealTimers();
     }
   });
+
+  it("R4-4: in_flight approval failure after A->B->A reissues fresh interactive card so retry settles and flushes queue", async () => {
+    const s = await createBoundStack();
+    const rawReq = {
+      id: "req-r4-4",
+      provider: "codex",
+      kind: "tool",
+      name: "exec",
+      title: "Run",
+      description: "ls",
+      actions: [
+        { id: "allow", label: "允许本次", behavior: "allow" },
+        { id: "deny", label: "拒绝", behavior: "deny" },
+      ],
+    };
+    const snapAWithPerm = () =>
+      page({
+        agentId: "a1",
+        agent: { title: "A1", status: "idle", pendingPermissions: [rawReq] } as unknown as TimelinePage["agent"],
+      });
+    s.paseo.readBehavior = async (id) => (id === "a1" ? snapAWithPerm() : page({ agentId: id }));
+    s.paseo.pendings.set("a1", [makeToolPerm("req-r4-4", "a1")]);
+    await s.session.idle();
+
+    await s.session.handleText(incoming("after-retry-ok", "id-r4-4"));
+    expect(s.sends).toHaveLength(0);
+
+    const oldCard = s.feishu.cards.find((c) => JSON.stringify(c.card).includes("允许本次"))!;
+    const oldTok = extractBtnToken(oldCard.card, "允许本次");
+
+    const gate = deferred<RespondPermissionResult>();
+    s.paseo.respondBehavior = async () => gate.promise;
+    await s.session.handleCardAction({
+      messageId: oldCard.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: oldTok },
+    });
+    await vi.waitFor(() => expect(s.paseo.responds).toHaveLength(1));
+
+    // While in_flight, switch A -> B (expires old card) then switch B -> A (snapshot skips in_flight)
+    await switchTo(s.session, s.paseo, s.feishu, "a2");
+    expect(
+      s.feishu.updates.some(
+        (u) => u.messageId === oldCard.messageId && JSON.stringify(u.card).includes("已过期"),
+      ),
+    ).toBe(true);
+
+    const cardsBeforeBack = s.feishu.cards.length;
+    const readsBeforeBack = s.paseo.readCalls.length;
+    await switchTo(s.session, s.paseo, s.feishu, "a1");
+    await vi.waitFor(() => expect(s.paseo.readCalls.length).toBeGreaterThan(readsBeforeBack));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      s.feishu.cards.slice(cardsBeforeBack).filter((c) => JSON.stringify(c.card).includes("允许本次")),
+    ).toHaveLength(0);
+
+    // in_flight RPC fails back on A -> must reissue a fresh interactive card on current binding
+    s.paseo.respondBehavior = null;
+    gate.resolve({ ok: false, reason: "failed" });
+    await s.session.idle();
+    expect(
+      s.feishu.cards.slice(cardsBeforeBack).some((c) => JSON.stringify(c.card).includes("允许本次")),
+    ).toBe(true);
+
+    const freshCard = s.feishu.cards.slice(cardsBeforeBack).find((c) => JSON.stringify(c.card).includes("允许本次"))!;
+    const freshTok = extractBtnToken(freshCard.card, "允许本次");
+    expect(freshTok).not.toBe(oldTok);
+
+    s.paseo.readBehavior = async () => page({ agentId: "a1" });
+    await s.session.handleCardAction({
+      messageId: freshCard.messageId,
+      chatId: CHAT,
+      action: { action: "permission_action", t: freshTok },
+    });
+    await s.session.idle();
+    expect(s.sends.map((x) => x.text)).toEqual(["after-retry-ok"]);
+    expect(s.store.state.decidedPermissions["req-r4-4"]?.decision).toBe("allow");
+    await s.session.close();
+  });
 });

@@ -729,16 +729,6 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       state.requests.set(permission.requestId, rec);
     }
 
-    const backfillKey = `${bound.generation}:${permission.requestId}`;
-    if (options.backfill) {
-      if (state.backfilledRequests.has(backfillKey)) return;
-      state.backfilledRequests.add(backfillKey);
-      if (state.backfilledRequests.size > RECORD_LIMIT) {
-        const oldest = state.backfilledRequests.values().next();
-        if (!oldest.done) state.backfilledRequests.delete(oldest.value);
-      }
-    }
-
     const notifyKey = `perm:${permission.requestId}`;
     if (!state.persisted.notified.some((n) => n.key === notifyKey)) {
       state.persisted.notified.push({ key: notifyKey, at: now() });
@@ -4201,16 +4191,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
 
         rec.lifecycle = "open";
-        const isSameBoundGen =
-          state.bound !== null &&
-          state.bound.agentId === rec.agentId &&
-          state.bound.generation === rec.card.displayGeneration;
-
-        if (!isSameBoundGen || rec.card.status === "expired") {
+        const isCurrentAgent = state.bound !== null && state.bound.agentId === rec.agentId;
+        if (!isCurrentAgent) {
           if (clickedTok && state.retiredTokens.has(clickedTok)) {
             state.retiredTokens.set(clickedTok, "卡片已过期");
           }
-          // 已经切走（旧卡 expired）：不改旧卡（不调 rotateRequestCard），等切回时再补发新卡。
+          // 已切到其他会话：不改旧卡，保留 open 等切回该会话后再由快照补发新卡。
           emitSendText(
             ctx,
             label.chatId,
@@ -4222,22 +4208,37 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           return;
         }
 
+        const canRotateInPlace =
+          state.bound!.generation === rec.card.displayGeneration &&
+          rec.card.status !== "expired" &&
+          rec.card.status !== "none" &&
+          rec.card.status !== "fallback_text";
+
         if (clickedTok && state.retiredTokens.has(clickedTok)) {
-          state.retiredTokens.set(clickedTok, "请求已更新，请使用最新卡片重试");
+          state.retiredTokens.set(
+            clickedTok,
+            canRotateInPlace
+              ? "请求已更新，请使用最新卡片重试"
+              : rec.card.status === "expired" || state.bound!.generation !== rec.card.displayGeneration
+                ? "卡片已过期"
+                : "请求已更新，请使用最新卡片重试",
+          );
         }
-        if (rec.card.status === "none" || rec.card.status === "fallback_text") {
+
+        if (canRotateInPlace) {
+          rotateRequestCard(ctx, rec);
+        } else {
+          // A->B->A 切回期间旧卡已过期，或尚无可用互动卡：在当前绑定立即补发新卡，避免队列永久阻塞。
           await ensureRequestCard(ctx, state.bound!, rec.agentTitle, rec.permission, {
             backfill: false,
             forceNew: true,
           });
           if (ctx.isClosed()) return;
-        } else {
-          rotateRequestCard(ctx, rec);
         }
 
         emitSendText(
           ctx,
-          label.chatId,
+          state.bound!.chatId,
           res.reason === "unknown"
             ? "审批结果不确定，未重复提交，请到 Paseo 核对。"
             : `审批未成功（${res.reason}），未重复提交，请到 Paseo 核对。`,
@@ -4720,7 +4721,6 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           state.activeTokens.clear();
           state.retiredTokens.clear();
           state.navigationCards.clear();
-          state.backfilledRequests.clear();
           pendingHistory.length = 0;
 
           // 消费全部未调用的卡片回调与文字完成器（T22）

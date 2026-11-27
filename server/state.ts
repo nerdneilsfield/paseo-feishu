@@ -186,7 +186,6 @@ export interface SessionState {
   navigationCards: Map<string, { generation: number; chatId: string }>;
   activeTokens: Map<string, TokenBinding>;
   retiredTokens: Map<string, string>;
-  backfilledRequests: Set<string>;
   historyOpId: OpId | null;
 }
 
@@ -269,7 +268,6 @@ export function createSessionState(
     navigationCards: new Map(),
     activeTokens: new Map(),
     retiredTokens: new Map(),
-    backfilledRequests: new Set(),
     historyOpId: null,
   };
 }
