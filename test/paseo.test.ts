@@ -344,28 +344,19 @@ describe("createPaseoPort", () => {
       errSpy.mockRestore();
     }
 
-    // dispatchSend 仅在实际调用 handle.send 时触发 onDispatched，not_connected 时不触发
-    const onDispatched = vi.fn();
+    // dispatchSend 透传稳定 messageId 且不改动 not_connected 行为
     refHandle(api, "d2").send.mockResolvedValueOnce({} as never);
-    await (port.dispatchSend as (a: string, t: string, b?: "steer", cb?: () => void) => Promise<unknown>)(
-      "d2",
-      "hello",
-      "steer",
-      onDispatched,
-    );
-    expect(onDispatched).toHaveBeenCalledTimes(1);
+    await port.dispatchSend("d2", "hello", "steer", "id-d2");
+    expect(refHandle(api, "d2").send).toHaveBeenLastCalledWith("hello", {
+      activeTurnBehavior: "steer",
+      messageId: "id-d2",
+    });
     const offlineSetup = setupClient("disconnected");
     const offlinePort = createPaseoPort({ paseoUrl: "ws://x" });
-    const offlineDispatched = vi.fn();
-    expect(
-      await (offlinePort.dispatchSend as (a: string, t: string, b?: "steer", cb?: () => void) => Promise<unknown>)(
-        "d2",
-        "hello",
-        "steer",
-        offlineDispatched,
-      ),
-    ).toEqual({ ok: false, reason: "not_connected" });
-    expect(offlineDispatched).not.toHaveBeenCalled();
+    expect(await offlinePort.dispatchSend("d2", "hello", "steer", "id-d2")).toEqual({
+      ok: false,
+      reason: "not_connected",
+    });
     expect(refHandle(offlineSetup.api, "d2").send).not.toHaveBeenCalled();
   });
 
@@ -520,6 +511,40 @@ describe("createPaseoPort", () => {
       expect(output).toContain('"event":"paseo.permission.respond.failed"');
       expect(output).not.toContain("secret-paseo-pw");
       expect(output).toContain("[redacted]");
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("dispatchSend 与 send 透传稳定 messageId，并在 daemon 返回 agent_request_outcome_unknown 时映射为 unknown", async () => {
+    const { api } = setupClient();
+    const port = createPaseoPort({ paseoUrl: "ws://x" });
+
+    const h = refHandle(api, "m-agent");
+    h.refresh.mockResolvedValue({ agent: fakeSnapshot({ id: "m-agent" }), project: null });
+    h.send.mockResolvedValue(undefined);
+
+    await port.dispatchSend("m-agent", "hello", "steer", "msg-stable-1");
+    expect(h.send).toHaveBeenLastCalledWith("hello", { activeTurnBehavior: "steer", messageId: "msg-stable-1" });
+
+    await port.send("m-agent", "direct", "interrupt", {
+      messageId: "msg-stable-2",
+    });
+    expect(h.send).toHaveBeenLastCalledWith("direct", { activeTurnBehavior: "interrupt", messageId: "msg-stable-2" });
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      h.send.mockRejectedValueOnce(new Error("agent_request_outcome_unknown"));
+      expect(await port.dispatchSend("m-agent", "hello", "steer", "msg-stable-1")).toEqual({
+        ok: false,
+        reason: "unknown",
+      });
+
+      h.send.mockRejectedValueOnce(new Error("agent_request_key_conflict"));
+      expect(await port.dispatchSend("m-agent", "hello", "steer", "msg-stable-1")).toEqual({
+        ok: false,
+        reason: "unknown",
+      });
     } finally {
       errSpy.mockRestore();
     }

@@ -27,7 +27,7 @@ const queuedSchema = z.object({
 });
 
 const inFlightSchema = queuedSchema.extend({
-  unsent: z.literal(true).optional(),
+  clientMessageId: z.string().optional(),
 });
 
 const shellJobSchema = z.object({

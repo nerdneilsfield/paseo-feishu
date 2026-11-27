@@ -14,7 +14,7 @@ import {
   maybeCleanupRequest,
   releaseSlot,
   shouldArmFollowUpWait,
-  stripUnsent,
+  toQueuedMessage,
   type PersistedInFlight,
   type RequestRecord,
 } from "../server/state.js";
@@ -60,7 +60,7 @@ function requestRec(over: Partial<RequestRecord> = {}): RequestRecord {
 }
 
 describe("state machine pure helpers", () => {
-  it("createSessionState loads binding into unknown view and captures startupLeftovers including unsent", () => {
+  it("createSessionState loads binding into unknown view and captures startupLeftovers with clientMessageId", () => {
     const raw = emptyState();
     raw.binding = {
       chatId: "c1",
@@ -72,14 +72,14 @@ describe("state machine pure helpers", () => {
       pickerWorkspaceId: null,
     };
     const inFlight: Record<string, PersistedInFlight> = {
-      a1: { id: "q1", text: "hi", behavior: "steer", at: 10, unsent: true },
+      a1: { id: "q1", text: "hi", behavior: "steer", at: 10, clientMessageId: "q1" },
     };
     (raw as unknown as { inFlight: Record<string, PersistedInFlight> }).inFlight = inFlight;
 
     const state = createSessionState(raw, true);
     expect(state.bound).toMatchObject({ agentId: "a1", chatId: "c1", view: "unknown", generation: 1 });
     expect(state.startupLeftovers).toEqual([["a1", inFlight.a1]]);
-    expect(stripUnsent(inFlight.a1!)).toEqual<QueuedMessage>({
+    expect(toQueuedMessage(inFlight.a1!)).toEqual<QueuedMessage>({
       id: "q1",
       text: "hi",
       behavior: "steer",

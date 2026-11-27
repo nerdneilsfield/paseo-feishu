@@ -512,8 +512,8 @@ export function canSwitchVerifyProceed(
   return true;
 }
 
-export function stripUnsent(item: PersistedInFlight): QueuedMessage {
-  return { id: item.id, text: item.text, behavior: item.behavior, at: item.at };
+export function toQueuedMessage(item: PersistedInFlight): QueuedMessage {
+  return { id: item.clientMessageId ?? item.id, text: item.text, behavior: item.behavior, at: item.at };
 }
 
 export function maybeCleanupRequest(state: SessionState, rec: RequestRecord): boolean {

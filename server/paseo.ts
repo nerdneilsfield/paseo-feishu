@@ -330,14 +330,16 @@ export function createPaseoPort(
     agentId: string,
     text: string,
     behavior?: ActiveTurnBehavior,
-    onDispatched?: () => void,
+    messageId?: string,
   ): Promise<SendResult> {
     if (!isConnected()) return { ok: false, reason: "not_connected" };
     const handle = api.agents.ref(agentId);
+    const sendOptions: { activeTurnBehavior?: ActiveTurnBehavior; messageId?: string } = {
+      ...(behavior ? { activeTurnBehavior: behavior } : {}),
+      ...(messageId ? { messageId } : {}),
+    };
     try {
-      const sendPromise = handle.send(text, behavior ? { activeTurnBehavior: behavior } : undefined);
-      onDispatched?.();
-      await sendPromise;
+      await handle.send(text, Object.keys(sendOptions).length > 0 ? sendOptions : undefined);
       return { ok: true };
     } catch (err) {
       logError("paseo.send.failed", err, { agentId: idHint(agentId) }, [config.paseoPassword ?? ""]);
@@ -460,7 +462,7 @@ export function createPaseoPort(
     ): Promise<SendResult> {
       const pre = await precheckAgentImpl(agentId, sendOpts);
       if (!pre.ok) return pre;
-      return dispatchSendImpl(agentId, text, behavior);
+      return dispatchSendImpl(agentId, text, behavior, sendOpts?.messageId);
     },
 
     async respondToPermission(

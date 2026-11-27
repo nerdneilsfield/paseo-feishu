@@ -48,10 +48,23 @@ describe("createFileStore", () => {
       text: "queued",
       behavior: "steer",
       at: 11,
-      unsent: true,
+      clientMessageId: "inf-1",
     };
     await store.save(s);
     expect(await store.load()).toEqual(s);
+  });
+
+  it("loads pre-clientMessageId legacy JSON containing unsent field without throwing", async () => {
+    const p = await tmpFile("legacy-unsent.json");
+    const legacy = {
+      ...emptyState(),
+      inFlight: {
+        "agent-1": { id: "inf-old", text: "old", behavior: "steer", at: 11, unsent: true },
+      },
+    };
+    await fs.writeFile(p, JSON.stringify(legacy), "utf8");
+    const loaded = await createFileStore(p).load();
+    expect(loaded.inFlight["agent-1"]).toEqual({ id: "inf-old", text: "old", behavior: "steer", at: 11 });
   });
 
   it("loads legacy version 1 JSON without inFlight field by defaulting inFlight to {}", async () => {

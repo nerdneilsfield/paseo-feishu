@@ -79,7 +79,7 @@ import {
   nextProcessGeneration,
   releaseSlot,
   shouldArmFollowUpWait,
-  stripUnsent,
+  toQueuedMessage,
   trimPersistedInMemory,
   type BoundView,
   type OpId,
@@ -179,7 +179,6 @@ function withTimeout<T>(
 type SessionEvent =
   | { type: "startup" }
   | { type: "close" }
-  | { type: "sendDispatched"; agentId: string; opId: OpId }
   | { type: "text"; msg: IncomingText; done: () => void }
   | { type: "cardAction"; evt: IncomingCardAction; respond: (r: CardResponse) => void }
   | { type: "paseoConnection"; connected: boolean }
@@ -2094,12 +2093,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           fromQueueModeDirect: false,
         },
         run: () =>
-          paseo.send(
-            bound.agentId,
-            msg.text,
-            explicitBehavior,
-            sendBehavior === "steer" ? { abortIfPendingPermissions: true } : undefined,
-          ),
+          paseo.send(bound.agentId, msg.text, explicitBehavior, {
+            ...(sendBehavior === "steer" ? { abortIfPendingPermissions: true } : {}),
+            messageId: msg.messageId,
+          }),
       });
       return;
     }
@@ -2209,6 +2206,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         paseo.send(bound.agentId, msg.text, undefined, {
           abortIfPendingPermissions: true,
           requireIdle: true,
+          messageId: msg.messageId,
         }),
     });
   }
@@ -3414,13 +3412,17 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
         const item = q.shift()!;
         if (q.length === 0) delete state.persisted.queue[label.agentId];
-        // 持久化 inFlight 时保留 unsent: true，仅当确实调用 handle.send() 才由 sendDispatched 剥离。
-        state.persisted.inFlight[label.agentId] = { ...stripUnsent(item), unsent: true };
+        // 持久化带稳定 clientMessageId 的 inFlight 占位，崩溃/停机重启可安全按 Paseo MessageReceipts 幂等重放。
+        const inFlightItem: PersistedInFlight = {
+          ...toQueuedMessage(item),
+          clientMessageId: item.id,
+        };
+        state.persisted.inFlight[label.agentId] = inFlightItem;
         const ok1 = await ctx.save();
         if (!ok1) {
           delete state.persisted.inFlight[label.agentId];
           const restored = state.persisted.queue[label.agentId] ?? (state.persisted.queue[label.agentId] = []);
-          restored.unshift(stripUnsent(item));
+          restored.unshift(toQueuedMessage(item));
           releaseSlot(state, label.agentId, "writeSlot", opId);
           if (ctx.isClosed()) return;
           scheduleAdvanceBackoff(ops, advanceSaveBackoffMs);
@@ -3431,17 +3433,17 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           return;
         }
         if (ctx.isClosed()) {
-          // 停机阶段保留刚落盘的 unsent: true 记录，重启时由 startup 原样放回队首。
+          // 停机阶段保留刚落盘的带 clientMessageId 记录，重启时由 startup 幂等恢复到队首。
           releaseSlot(state, label.agentId, "writeSlot", opId);
           return;
         }
 
-        // 写盘期间若已断线/关闭/归档，立即放回队首；即使回滚写盘也失败，磁盘上仍有 unsent: true！
+        // 写盘期间若已断线/关闭/归档，立即退回队首；即使回滚写盘也失败，磁盘上仍有 clientMessageId 供重启安全恢复。
         if (state.closed || !state.connected || !paseo.isReady() || ops.archived) {
           delete state.persisted.inFlight[label.agentId];
           if (!ops.archived) {
             const restored = state.persisted.queue[label.agentId] ?? (state.persisted.queue[label.agentId] = []);
-            restored.unshift(stripUnsent(item));
+            restored.unshift(toQueuedMessage(item));
           }
           const rbOk = await ctx.save();
           if (!rbOk) state.saveRetryPending = true;
@@ -3454,7 +3456,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         if (!claimSlot(state, label.agentId, "writeSlot", sendOpId)) {
           delete state.persisted.inFlight[label.agentId];
           const restored = state.persisted.queue[label.agentId] ?? (state.persisted.queue[label.agentId] = []);
-          restored.unshift(stripUnsent(item));
+          restored.unshift(toQueuedMessage(item));
           if (!(await ctx.save())) state.saveRetryPending = true;
           if (!ctx.isClosed()) stepTail(ctx);
           return;
@@ -3465,7 +3467,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           source: "queue",
           chatId: bound.chatId,
           text: item.text,
-          queuedItem: stripUnsent(item),
+          messageId: inFlightItem.clientMessageId,
+          queuedItem: toQueuedMessage(item),
         };
         ctx.effect({
           opId: sendOpId,
@@ -3473,14 +3476,15 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             kind: "dispatchSend",
             agentId: label.agentId,
             generation: bound.generation,
-            item: stripUnsent(item),
+            item: inFlightItem,
           },
           run: () =>
-            paseo.dispatchSend(label.agentId, item.text, item.behavior, () => {
-              if (!state.closed && !executor.isClosing()) {
-                executor.post({ type: "sendDispatched", agentId: label.agentId, opId: sendOpId });
-              }
-            }),
+            paseo.dispatchSend(
+              label.agentId,
+              item.text,
+              item.behavior,
+              inFlightItem.clientMessageId,
+            ),
         });
         return;
       }
@@ -3522,7 +3526,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         } else if (sendResult.reason === "not_connected") {
           delete state.persisted.inFlight[label.agentId];
           const q = state.persisted.queue[label.agentId] ?? (state.persisted.queue[label.agentId] = []);
-          q.unshift(stripUnsent(inFlight));
+          q.unshift(toQueuedMessage(inFlight));
           const saved = await ctx.save();
           if (!saved) {
             // 退回队首写盘失败时置 saveRetryPending 等待后续常规写盘/重连覆盖，内存队列保留 q[0]。
@@ -4513,14 +4517,15 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             for (const [agentId, item] of state.startupLeftovers) {
               const cur = state.persisted.inFlight[agentId];
               if (!cur || cur.id !== item.id) continue;
-              if (item.unsent === true) {
-                // V4-A1: 确定未发出，剥离 unsent 后放回队首
+              if (item.clientMessageId) {
+                // 带稳定 clientMessageId 的记录由 Paseo MessageReceipts 幂等去重：重启安全放回队首。
                 const q = state.persisted.queue[agentId] ?? (state.persisted.queue[agentId] = []);
                 if (!q.some((existing) => existing.id === cur.id)) {
-                  q.unshift(stripUnsent(cur));
+                  q.unshift(toQueuedMessage(cur));
                 }
                 delete state.persisted.inFlight[agentId];
               } else {
+                // 无 clientMessageId 的旧版残留无法在 Paseo 去重：清理而不自动重发，提示核对。
                 delete state.persisted.inFlight[agentId];
                 if (notifyChat) {
                   possibleSentTexts.push(cur.text);
@@ -4792,17 +4797,6 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
         case "advanceRetryDue": {
           stepTail(ctx);
-          return;
-        }
-
-        case "sendDispatched": {
-          if (state.closed || ctx.isClosed()) return;
-          const ops = state.ops.get(event.agentId);
-          if (!ops || ops.inFlightSend?.opId !== event.opId) return;
-          const cur = state.persisted.inFlight[event.agentId];
-          if (!cur || cur.unsent !== true) return;
-          state.persisted.inFlight[event.agentId] = stripUnsent(cur);
-          if (!(await ctx.save())) state.saveRetryPending = true;
           return;
         }
 

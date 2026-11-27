@@ -55,8 +55,8 @@ export interface NotifiedMarker {
 /** 去重记录的容量上限；内存与落盘用同一个值，避免只在写文件时裁剪。 */
 export const RECORD_LIMIT = 500;
 
-/** 持久化的在途排队消息：unsent=true 标记尚未离线的确定未发出条目，启动时放回队首。 */
-export type PersistedInFlight = QueuedMessage & { unsent?: true };
+/** 持久化的在途排队消息：携带稳定 clientMessageId 供 Paseo MessageReceipts 跨重连/重启幂等去重；缺失仅见于旧版升级前状态。 */
+export type PersistedInFlight = QueuedMessage & { clientMessageId?: string };
 
 export type DecidedPermissionState = "allow" | "deny" | "answered" | "resolved_elsewhere" | "unconfirmed";
 
@@ -291,6 +291,8 @@ export interface SendOptions {
   abortIfPendingPermissions?: boolean;
   /** 仅当回合确认空闲且无 activeTurn 时才允许发送，避免抢跑 followUpPrompt。 */
   requireIdle?: boolean;
+  /** 稳定客户端消息 ID（透传给 Paseo MessageReceipts 幂等去重）。 */
+  messageId?: string;
 }
 
 export type PrecheckResult =
@@ -370,12 +372,12 @@ export interface PaseoPort {
   refreshAgent(agentId: string): Promise<AgentSummary | null>;
   /** 只读发送前预检：核对未归档、无待处理权限、空闲，绝不调用 handle.send()。 */
   precheckAgent(agentId: string, options?: SendOptions): Promise<PrecheckResult>;
-  /** 直接发送（已预检且写入 inFlight 后使用）：只调用一次 handle.send()，并在确实调用后触发 onDispatched。 */
+  /** 直接发送（已预检且写入 inFlight 后使用）：只调用一次 handle.send()，透传稳定 messageId 供 Paseo 幂等去重。 */
   dispatchSend(
     agentId: string,
     text: string,
     behavior?: ActiveTurnBehavior,
-    onDispatched?: () => void,
+    messageId?: string,
   ): Promise<SendResult>;
   /** 预检并发送（直发与兼容调用）。 */
   send(

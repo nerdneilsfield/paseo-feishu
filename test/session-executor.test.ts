@@ -171,8 +171,11 @@ class ControlledPaseo implements PaseoPort {
     agentId: string;
     text: string;
     behavior?: ActiveTurnBehavior;
+    messageId?: string;
     options?: SendOptions;
   }> = [];
+  providerExecutions: Array<{ agentId: string; text: string; messageId?: string }> = [];
+  receipts: Map<string, "pending" | "completed"> | null = null;
   sendBehavior:
     | ((
         kind: "dispatch" | "direct",
@@ -282,18 +285,35 @@ class ControlledPaseo implements PaseoPort {
     agentId: string,
     text: string,
     behavior?: ActiveTurnBehavior,
-    onDispatched?: () => void,
+    messageId?: string,
   ): Promise<SendResult> {
-    this.sends.push({ kind: "dispatch", agentId, text, behavior });
+    this.sends.push({ kind: "dispatch", agentId, text, behavior, ...(messageId ? { messageId } : {}) });
     if (this.dropNextDispatch) {
       this.dropNextDispatch = false;
       this.ready = false;
       return { ok: false, reason: "not_connected" };
     }
     if (!this._ready) return { ok: false, reason: "not_connected" };
-    onDispatched?.();
-    if (this.sendBehavior) return this.sendBehavior("dispatch", agentId, text, behavior);
-    return this.sendQueue.shift() ?? { ok: true };
+    if (this.receipts && messageId) {
+      const key = `${agentId}:${messageId}`;
+      const existing = this.receipts.get(key);
+      if (existing === "completed") return { ok: true };
+      if (existing === "pending") return { ok: false, reason: "unknown" };
+      const res = this.sendBehavior
+        ? await this.sendBehavior("dispatch", agentId, text, behavior)
+        : (this.sendQueue.shift() ?? { ok: true as const });
+      if (!this.receipts.has(key)) this.receipts.set(key, res.ok ? "completed" : "pending");
+      this.providerExecutions.push({ agentId, text, messageId });
+      return res;
+    }
+    if (this.sendBehavior) {
+      const res = await this.sendBehavior("dispatch", agentId, text, behavior);
+      this.providerExecutions.push({ agentId, text, ...(messageId ? { messageId } : {}) });
+      return res;
+    }
+    const res = this.sendQueue.shift() ?? { ok: true };
+    this.providerExecutions.push({ agentId, text, ...(messageId ? { messageId } : {}) });
+    return res;
   }
   async send(
     agentId: string,
@@ -301,7 +321,15 @@ class ControlledPaseo implements PaseoPort {
     behavior?: ActiveTurnBehavior,
     options?: SendOptions,
   ): Promise<SendResult> {
-    this.sends.push({ kind: "direct", agentId, text, behavior, ...(options ? { options } : {}) });
+    const messageId = (options as { messageId?: string } | undefined)?.messageId;
+    this.sends.push({
+      kind: "direct",
+      agentId,
+      text,
+      behavior,
+      ...(messageId ? { messageId } : {}),
+      ...(options ? { options } : {}),
+    });
     if (this.sendBehavior) return this.sendBehavior("direct", agentId, text, behavior, options);
     if (!this._ready) return { ok: false, reason: "not_connected" };
     return this.sendQueue.shift() ?? { ok: true };
@@ -1529,7 +1557,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await sUnbound.session.close();
   });
 
-  it("V4-A1: startup restores persisted inFlight with unsent:true back to queue[0] without warning and sends once ready", async () => {
+  it("V4-A1: startup restores persisted inFlight with clientMessageId back to queue[0] without warning and sends once ready", async () => {
     const init = emptyState();
     init.binding = {
       chatId: CHAT,
@@ -1540,7 +1568,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
       pickerRevision: 1,
       pickerWorkspaceId: null,
     };
-    init.inFlight["a1"] = { id: "id-u1", text: "confirmed-unsent", behavior: "steer", at: 10, unsent: true };
+    init.inFlight["a1"] = { id: "id-u1", text: "confirmed-unsent", behavior: "steer", at: 10, clientMessageId: "id-u1" };
     init.queue["a1"] = [{ id: "id-u2", text: "queued-after", behavior: "steer", at: 20 }];
 
     const s = await createBoundStack({ persisted: init });
@@ -1860,7 +1888,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
     expect(s.store.state.shellJobs).toHaveLength(0);
   });
 
-  it("R4-1b: close() during inFlight save blocks dispatchSend, preserves unsent, and avoids post-close followUpWait timers", async () => {
+  it("R4-1b: close() during inFlight save blocks dispatchSend, preserves clientMessageId, and avoids post-close followUpWait timers", async () => {
     // Part 1: donePrecheckSend save suspended -> close() -> dispatchSend never runs, restart restores m1 cleanly
     const s = await createBoundStack();
     s.paseo.readBehavior = async () => page({}, "busy", "t1", true);
@@ -1870,7 +1898,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
     const saveGate = deferred<boolean>();
     let precheckSaveEntered = false;
     s.store.saveBehavior = (next) => {
-      if (next.inFlight["a1"]?.unsent === true) {
+      if (next.inFlight["a1"]?.clientMessageId === "id-r4-1b") {
         precheckSaveEntered = true;
         return saveGate.promise;
       }
@@ -1885,7 +1913,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
     await closing;
 
     expect(s.sends).toHaveLength(0);
-    expect(s.store.state.inFlight["a1"]?.unsent).toBe(true);
+    expect(s.store.state.inFlight["a1"]?.clientMessageId).toBe("id-r4-1b");
     expect(s.store.state.queue["a1"] ?? []).toHaveLength(0);
 
     const sReopen = await createBoundStack({ persisted: s.store.state });
@@ -1944,7 +1972,7 @@ describe("session executor acceptance T01-T30 & V4", () => {
     }
   });
 
-  it("R4-2: not_connected before handle.send + failed rollback save preserves unsent:true so restart restores queue[0]", async () => {
+  it("R4-2: not_connected before handle.send + failed rollback save preserves clientMessageId so restart replays idempotently", async () => {
     // Part 1: disconnect right before handle.send + rollback save failure -> restart restores queue[0] without "可能已发出"
     const s = await createBoundStack();
     s.paseo.readBehavior = async () => page({}, "busy", "t1", true);
@@ -1964,31 +1992,29 @@ describe("session executor acceptance T01-T30 & V4", () => {
     s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
     await vi.waitFor(() => expect(s.sends.map((x) => x.text)).toContain("must-not-drop"));
     await s.session.idle();
-    // Disk still holds unsent: true because handle.send was never reached and rollback save failed
-    expect(s.store.state.inFlight["a1"]?.unsent).toBe(true);
+    // Disk still holds clientMessageId so restart recovers cleanly without dropping or duplicating
+    expect(s.store.state.inFlight["a1"]?.clientMessageId).toBe("id-r4-2a");
     await s.session.close();
 
     const sRestart = await createBoundStack({ persisted: s.store.state });
     await vi.waitFor(() => expect(sRestart.sends.map((x) => x.text)).toEqual(["must-not-drop"]));
+    expect(sRestart.sends[0]?.messageId).toBe("id-r4-2a");
     expect(sRestart.feishu.texts.some((t) => t.text.includes("可能已发出"))).toBe(false);
     await sRestart.session.close();
 
-    // Part 2: once handle.send actually starts (onDispatched fires), unsent is stripped -> crash/restart warns without resending
-    const s2 = await createBoundStack();
-    s2.paseo.readBehavior = async () => page({}, "busy", "t1", true);
-    await s2.session.idle();
-    await s2.session.handleText(incoming("may-have-sent", "id-r4-2b"));
-    const hangSend = deferred<SendResult>();
-    s2.paseo.sendBehavior = async () => hangSend.promise;
-    s2.paseo.readBehavior = async () => page({});
-    s2.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
-    await vi.waitFor(() => expect(s2.sends.map((x) => x.text)).toEqual(["may-have-sent"]));
-    await vi.waitFor(() =>
-      expect(s2.store.state.inFlight["a1"] && s2.store.state.inFlight["a1"].unsent).toBeUndefined(),
-    );
-    await s2.session.close();
-
-    const s2Restart = await createBoundStack({ persisted: s2.store.state });
+    // Part 2: legacy pre-clientMessageId inFlight without clientMessageId still warns cleanly without resending
+    const legacyState = emptyState();
+    legacyState.binding = {
+      chatId: CHAT,
+      openId: OWNER,
+      agentId: "a1",
+      bindingRevision: 1,
+      pickerMessageId: "p1",
+      pickerRevision: 1,
+      pickerWorkspaceId: null,
+    };
+    legacyState.inFlight["a1"] = { id: "id-r4-2b", text: "may-have-sent", behavior: "steer", at: 10 };
+    const s2Restart = await createBoundStack({ persisted: legacyState });
     await s2Restart.session.idle();
     expect(s2Restart.sends).toHaveLength(0);
     expect(s2Restart.feishu.texts.some((t) => t.text.includes("可能已发出"))).toBe(true);
@@ -2472,5 +2498,95 @@ describe("session executor acceptance T01-T30 & V4", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("R5-1: close/crash during in-flight dispatchSend replays safely via stable Paseo messageId dedup without duplicate provider delivery", async () => {
+    // Part A (exact GPT #1 & Gemini #1 race): m1 & m2 queued -> m1 enters handle.send (completed receipt on Paseo),
+    // another step holds ctx.save() -> close() drops pending sendDispatched / doneSend before inFlight clears ->
+    // restart replays m1 with identical messageId -> Paseo MessageReceipts returns ok without re-executing provider!
+    const sharedReceipts = new Map<string, "pending" | "completed">();
+    const s = await createBoundStack();
+    s.paseo.receipts = sharedReceipts;
+    s.paseo.readBehavior = async () => page({}, "busy", "t1", true);
+    await s.session.idle();
+    await s.session.handleText(incoming("m1-r5-1", "id-r5-1a"));
+    await s.session.handleText(incoming("m2-r5-1", "id-r5-1b"));
+
+    const m1Gate = deferred<SendResult>();
+    s.paseo.sendBehavior = async (_k, _a, text) => {
+      if (text === "m1-r5-1") {
+        // Simulates handle.send() reaching Paseo server, executing provider once, and writing completed receipt
+        sharedReceipts.set("a1:id-r5-1a", "completed");
+        return m1Gate.promise;
+      }
+      return { ok: true };
+    };
+    s.paseo.readBehavior = async () => page({});
+    s.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await vi.waitFor(() => expect(s.sends.some((x) => x.text === "m1-r5-1")).toBe(true));
+
+    // Block another queued step in ctx.save() so sendDispatched (if posted) is queued behind it and dropped by close()
+    const holdSaveEntered = deferred<void>();
+    const holdSaveGate = deferred<boolean>();
+    s.store.saveBehavior = (next) => {
+      if (next.sendBehavior === "steer") {
+        holdSaveEntered.resolve();
+        return holdSaveGate.promise;
+      }
+      return true;
+    };
+    const pBehavior = s.session.handleText(incoming("/behavior steer", "id-beh-r51"));
+    await holdSaveEntered.promise;
+
+    const closing = s.session.close();
+    holdSaveGate.resolve(true);
+    m1Gate.resolve({ ok: true });
+    await closing;
+    await pBehavior;
+
+    // On restart with the same shared Paseo receipts store: m1 MUST NOT execute a second time on provider!
+    const sRestart = await createBoundStack({ persisted: s.store.state });
+    sRestart.paseo.receipts = sharedReceipts;
+    await vi.waitFor(() => expect(sRestart.sends.some((x) => x.text === "m2-r5-1")).toBe(true));
+    await sRestart.session.idle();
+
+    const m1Execs =
+      s.paseo.providerExecutions.filter((x) => x.text === "m1-r5-1").length +
+      sRestart.paseo.providerExecutions.filter((x) => x.text === "m1-r5-1").length;
+    expect(m1Execs).toBe(1);
+    expect(sRestart.feishu.texts.some((t) => t.text.includes("可能已发出"))).toBe(false);
+    expect(sRestart.store.state.inFlight["a1"]).toBeUndefined();
+    await sRestart.session.close();
+
+    // Part B: pending receipt on Paseo (crashed/closed before completed receipt) -> replay hits agent_request_outcome_unknown -> clears inFlight & warns once
+    const pendingReceipts = new Map<string, "pending" | "completed">();
+    const s2 = await createBoundStack();
+    s2.paseo.receipts = pendingReceipts;
+    s2.paseo.readBehavior = async () => page({}, "busy", "t1", true);
+    await s2.session.idle();
+    await s2.session.handleText(incoming("m1-pending", "id-r5-1-pend"));
+    await s2.session.handleText(incoming("m2-after-pend", "id-r5-1-next"));
+
+    const pendGate = deferred<SendResult>();
+    s2.paseo.sendBehavior = async (_k, _a, text) => {
+      if (text === "m1-pending") {
+        pendingReceipts.set("a1:id-r5-1-pend", "pending");
+        return pendGate.promise;
+      }
+      return { ok: true };
+    };
+    s2.paseo.readBehavior = async () => page({});
+    s2.session.onTurnEnded("a1", "A1", "t1", { kind: "completed" });
+    await vi.waitFor(() => expect(s2.sends.some((x) => x.text === "m1-pending")).toBe(true));
+    await s2.session.close();
+    pendGate.resolve({ ok: false, reason: "unknown" });
+
+    const s2Restart = await createBoundStack({ persisted: s2.store.state });
+    s2Restart.paseo.receipts = pendingReceipts;
+    await vi.waitFor(() => expect(s2Restart.sends.some((x) => x.text === "m2-after-pend")).toBe(true));
+    await s2Restart.session.idle();
+    expect(s2Restart.feishu.texts.some((t) => t.text.includes("发送结果不确定"))).toBe(true);
+    expect(s2Restart.store.state.inFlight["a1"]).toBeUndefined();
+    await s2Restart.session.close();
   });
 });

@@ -47,7 +47,7 @@ Plan status: implemented-v4（第四版·实施版，2026-11-26；已完整吸�
 
 ### 4.1 持久化状态 `PersistedState`（`contracts.ts` / `store.ts`）
 在现有 `version: 1` 格式上向后兼容地新增两项：
-- `inFlight: Record<string, PersistedInFlight>`（`QueuedMessage & { unsent?: true }`，`.optional()`，加载旧文件补 `{}`，不改 `version`；第 1 阶段持久化带 `unsent: true`，连接复核后再剥离 `unsent`）；
+- `inFlight: Record<string, PersistedInFlight>`（`QueuedMessage & { clientMessageId?: string }`，`.optional()`，加载旧文件补 `{}`，不改 `version`；写入带稳定 `clientMessageId` 供 Paseo `MessageReceipts` 幂等去重）；
 - `decidedPermissions[reqId].decision` 新增 `"unconfirmed"` 枚举值。
 
 ### 4.2 第一层状态：`TargetOps`（按 `agentId`）与唯一 `RequestRecord`（按 `requestId`）
@@ -209,7 +209,7 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 ### 6.1 启动闸门（`startupDone`）与遗留 `inFlight`
 1. `createSession` 早于 `channel.start` 执行：`await store.load()`；若 `persisted.binding?.agentId` 非空则立即装入 `BoundView(view: "unknown")`；快照 `startupLeftovers = Object.entries(persisted.inFlight)`；设 `startupDone = false`；注册 `paseo.onConnectionState` 写入初始 `connected`；投递 `startup`。
 2. `startupDone === false` 时不允许推进队列与发 `readTimeline`；早到文字按 `unknown` 规则安全入队或提示。
-3. `startup` 步骤：遍历仍匹配 `startupLeftovers` 的 `inFlight`——若 `item.unsent === true`（确定未发出），剥离 `unsent` 放回 `queue[0]`；否则删除并发送“服务重启前有一条排队消息处于发送中状态，可能已发出，未重发（请到 Paseo 核对）：「…」”；统一 `await ctx.save()`（失败置 `saveRetryPending = true`）；存在未完结 `shellJobs` 则启 2 秒轮询；置 `startupDone = true`；若在线且未归档立即启动观测；调 `stepTail(ctx)`。
+3. `startup` 步骤：遍历仍匹配 `startupLeftovers` 的 `inFlight`——若携带 `item.clientMessageId`，安全放回 `queue[0]` 交由 Paseo `MessageReceipts` 按同一 `messageId` 幂等重放（已完成的直接返回成功而不重发、`pending` 态返回 `agent_request_outcome_unknown` 收敛并提醒核对、未达的正常发送）；若为无 `clientMessageId` 的旧版残留，删除并发送“服务重启前有一条排队消息处于发送中状态，可能已发出，未重发（请到 Paseo 核对）：「…」”；统一 `await ctx.save()`（失败置 `saveRetryPending = true`）；存在未完结 `shellJobs` 则启 2 秒轮询；置 `startupDone = true`；若在线且未归档立即启动观测；调 `stepTail(ctx)`。
 
 ### 6.2 连接变化、观测生命周期与 `doneReadTimeline`
 - **断线 `paseoConnection(false)`**：置 `connected = false`；非归档 `bound` 退订 timeline、递增 `observationId`、置 `established = false`、`view = "unknown"`、`dirty = false`；保留 `bound.turn`、`bound.sent`、`ops.followUpWait`、`snapshotPendingIds` 与队列。
@@ -232,10 +232,10 @@ export function isTrackedAgent(state: SessionState, agentId: string): boolean {
 2. **步骤 1（`tryAdvance`）**：满足 `startupDone && connected && !switching && bound?.view === "ready" && !ops.archived && !ops.writeSlot && !persisted.inFlight[agentId] && !isBusy && queue.length > 0 && now() >= ops.advanceAfter` 时，占 `ops.writeSlot = opId1`，**消息暂留 `queue[0]`、不写 `inFlight`、不设 `bound.sent`**，派发只读预检效果 `precheckSend(agentId)`（执行 `handle.refresh()` 确认未归档、无待处理权限、空闲）。
 3. **步骤 2（`donePrecheckSend(opId1)`）**：
    - 若失败（`precheck_failed` / `busy` / `pending_permission` / `not_connected` / `archived` / `not_found`）：释放 `writeSlot`；`queue[0]` 从未进 `inFlight`（彻底消除确定未发出却在写盘失败重启后被丢弃的问题！）；`busy`/`pending_permission` 设退避 500ms、`precheck_failed` 设退避 1500ms 并触发快照；`archived`/`not_found` 按对应规则清理。
-   - 若通过：在排除自身 `writeSlot(opId1)` 的前提下复核（`isBusy(state, bound, { ignoreWriteOpId: opId1 })`）期间未归档且仍在同视图空闲且 `queue[0]` 仍在（若期间来了新回合或新审批则释槽跳过等待下次唤醒），取出 `queue[0]` 以两阶段持久化写入 `persisted.inFlight[agentId]`：
-     - 第 1 阶段先写带 `{ ...item, unsent: true }` 的 `inFlight` 并 `await ctx.save()`：若 `false` 放回 `queue[0]`、删 `inFlight`、释槽、调 `scheduleAdvanceBackoff(ctx, ops, 2000)` 并报错，不派发；
-     - 第 1 阶段写盘期间若已断线/关闭/归档：释放内存 `inFlight`（非归档则放回 `queue[0]`）并尝试 `await ctx.save()`，即使该回滚写盘也失败并随即重启，磁盘上保留的 `unsent: true` 也会在启动时恢复到 `queue[0]`；
-     - 第 2 阶段连接复核通过后剥离 `unsent` 正式占位并 `await ctx.save()`（失败则放回 `queue[0]` 置 `saveRetryPending = true` 并退避）：成功后转移 `ops.writeSlot = sendOpId`、设 `bound.sent`、派发 `dispatchSend(text, behavior)`。
+   - 若通过：在排除自身 `writeSlot(opId1)` 的前提下复核（`isBusy(state, bound, { ignoreWriteOpId: opId1 })`）期间未归档且仍在同视图空闲且 `queue[0]` 仍在（若期间来了新回合或新审批则释槽跳过等待下次唤醒），取出 `queue[0]` 单步写入带稳定 `clientMessageId` 的 `persisted.inFlight[agentId]` 并 `await ctx.save()`：
+     - 若 `save` 返回 `false`：放回 `queue[0]`、删 `inFlight`、释槽、调 `scheduleAdvanceBackoff(ctx, ops, 2000)` 并报错，不派发；
+     - 若写盘期间已断线/关闭/归档：`ctx.isClosed()` 时释槽并保留刚落盘的 `clientMessageId` 记录由重启幂等恢复；否则退回 `queue[0]`（归档时不退回）并 `await ctx.save()`，即使该回滚写盘也失败，磁盘上保留的 `clientMessageId` 仍保证重启安全恢复；
+     - 检查通过：转移 `ops.writeSlot = sendOpId`、设 `bound.sent`、派发 `dispatchSend(agentId, text, behavior, item.id)` 透传稳定 `messageId` 给 Paseo `MessageReceipts`。
 
 ### 6.4 发送结果结清（`doneSend`）
 - **第一段（无条件，含 `ops.archived === true`）**：按 `opId` 释 `writeSlot`、清 `ops.inFlightSend`：
