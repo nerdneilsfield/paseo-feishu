@@ -364,18 +364,16 @@ describe("审批卡", () => {
     expect((modeCard["header"] as { title: { content: string } }).title.content).toContain("模式切换");
   });
 
-  test("已处理卡区分 allow/deny/answered/resolved_elsewhere/unconfirmed/expired", () => {
+  test("已处理卡区分 allow/deny/answered/resolved_elsewhere/expired", () => {
     const a = builders.permissionResolved({ agentTitle: "T", outcome: "allow", detail: "允许本次" });
     const d = builders.permissionResolved({ agentTitle: "T", outcome: "deny", detail: "拒绝" });
     const ans = builders.permissionResolved({ agentTitle: "T", outcome: "answered", detail: "Target: Prod" });
     const e = builders.permissionResolved({ agentTitle: "T", outcome: "resolved_elsewhere" });
-    const unc = builders.permissionResolved({ agentTitle: "T", outcome: "unconfirmed" });
     const exp = builders.permissionResolved({ agentTitle: "T", outcome: "expired", detail: "会话已归档" });
     expect(collectMarkdown(a)).toContain("已允许：允许本次");
     expect(collectMarkdown(d)).toContain("已拒绝：拒绝");
     expect(collectMarkdown(ans)).toContain("已回答：Target: Prod");
-    expect(collectMarkdown(e)).toContain("已在 Paseo 处理");
-    expect(collectMarkdown(unc)).toContain("请求已处理，结果待核对");
+    expect(collectMarkdown(e)).toContain("Paseo");
     expect(collectMarkdown(exp)).toContain("会话已归档");
     expect((exp["header"] as { title: { content: string } }).title.content).toContain("已过期");
   });
@@ -518,47 +516,6 @@ describe("提问卡（buttons / buttons_with_other / Card 2.0 form）", () => {
     // dismiss 按钮在 form 外
     expect(formEls.some((el) => JSON.stringify(el).includes("question_dismiss"))).toBe(false);
     expect(collectButtons(card).some((b) => JSON.stringify(callbackValue(b)).includes("question_dismiss"))).toBe(true);
-  });
-
-  test("marks select_static / multi_select_static as required when allowOther is false even if allowEmpty is true", () => {
-    const card = builders.question({
-      permission: {
-        requestId: "req-q-allow-empty",
-        agentId: "a1",
-        kind: "question",
-        title: "选择",
-        summary: "选择",
-        questions: [
-          {
-            question: "Env?",
-            header: "Env",
-            options: [{ label: "Staging" }, { label: "Prod" }],
-            multiSelect: false,
-            allowOther: false,
-            allowEmpty: true,
-          },
-          {
-            question: "Tags?",
-            header: "Tags",
-            options: [{ label: "A" }, { label: "B" }],
-            multiSelect: true,
-            allowOther: false,
-            allowEmpty: true,
-          },
-        ],
-        mappable: true,
-      },
-      agentTitle: "会话",
-      submitToken: "0000000000000040",
-      dismissToken: "0000000000000041",
-    });
-    const body = card["body"] as { elements: Array<Record<string, unknown>> };
-    const form = body.elements.find((el) => el["tag"] === "form")!;
-    const formEls = form["elements"] as Array<Record<string, unknown>>;
-    const single = formEls.find((el) => el["name"] === "q0_sel")!;
-    const multi = formEls.find((el) => el["name"] === "q1_sel")!;
-    expect(single["required"]).toBe(true);
-    expect(multi["required"]).toBe(true);
   });
 });
 

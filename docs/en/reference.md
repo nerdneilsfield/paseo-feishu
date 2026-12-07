@@ -143,7 +143,7 @@ Polling runs only while a job is unfinished, once every two seconds; with nothin
 
 Only the last 3,000 characters of output come back; the full log stays in its file and the card shows the path. A non-zero exit code turns the card header red, and a missing exit code (killed by a signal) turns it orange.
 
-**Old cards expire.** Each new picker card increments the picker revision and records the new card's message ID. If a clicked card's message ID or revision does not match the record, the plugin answers "卡片已过期，请重新打开" (card expired; reopen it). Send `/sessions` to get a current card.
+**Old cards keep working.** Older picker, navigation and history cards still respond.
 
 **Callback time limit.** Feishu/Lark requires a response to a card click within 3 seconds. If the handler has not answered after 2.5 seconds, the plugin returns a loading toast, so the response stays inside the limit. Other toasts are info, warning, and error. Switching, refreshing, and approving continue in the background, and the plugin updates the card or sends a text reply when they finish.
 

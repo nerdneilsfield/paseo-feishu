@@ -42,42 +42,8 @@ describe("createFileStore", () => {
     };
     s.deliveries["m1"] = { state: "accepted", at: 7 };
     s.decidedPermissions["q1"] = { decision: "answered", at: 9 };
-    s.decidedPermissions["q2"] = { decision: "unconfirmed", at: 10 };
-    s.inFlight["agent-1"] = {
-      id: "inf-1",
-      text: "queued",
-      behavior: "steer",
-      at: 11,
-      clientMessageId: "inf-1",
-    };
     await store.save(s);
     expect(await store.load()).toEqual(s);
-  });
-
-  it("loads pre-clientMessageId legacy JSON containing unsent field without throwing", async () => {
-    const p = await tmpFile("legacy-unsent.json");
-    const legacy = {
-      ...emptyState(),
-      inFlight: {
-        "agent-1": { id: "inf-old", text: "old", behavior: "steer", at: 11, unsent: true },
-      },
-    };
-    await fs.writeFile(p, JSON.stringify(legacy), "utf8");
-    const loaded = await createFileStore(p).load();
-    expect(loaded.inFlight["agent-1"]).toEqual({ id: "inf-old", text: "old", behavior: "steer", at: 11 });
-  });
-
-  it("loads legacy version 1 JSON without inFlight field by defaulting inFlight to {}", async () => {
-    const p = await tmpFile("legacy-v1.json");
-    const legacy = {
-      version: 1,
-      binding: null,
-      deliveries: {},
-      notified: [],
-      decidedPermissions: {},
-    };
-    await fs.writeFile(p, JSON.stringify(legacy), "utf8");
-    expect(await createFileStore(p).load()).toEqual(emptyState());
   });
 
   it("throws StoreCorruptError on invalid JSON", async () => {

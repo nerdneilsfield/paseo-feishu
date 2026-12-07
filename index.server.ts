@@ -61,14 +61,15 @@ export function readConfig(env: NodeJS.ProcessEnv): PluginConfig {
   };
 }
 
-// contribute 同步返回清理回调（类型为 PluginCleanup），Paseo 宿主在停机时等待其返回的 Promise（plugin-process.ts:534 / runtime.ts:1693）。
-export default function contribute(server: PluginServerContext): () => Promise<void> {
+// contribute 必须同步返回 cleanup（宿主不等待 Promise）。所有异步启动放进 start()。
+export default function contribute(server: PluginServerContext): () => void {
   let config: PluginConfig;
   try {
     config = readConfig(process.env);
   } catch (err) {
+    // 配置缺失：不启动任何连接，插件保持空载并把原因写进日志。
     logError("config", err);
-    return async () => {};
+    return () => {};
   }
 
   logInfo("startup.config.loaded", {
@@ -86,18 +87,23 @@ export default function contribute(server: PluginServerContext): () => Promise<v
 
   let session: SessionController | null = null;
   let stopped = false;
-  let cleanupPromise: Promise<void> | null = null;
 
   const shell = createShellPort({
+    // 用 daemon 继承来的 $SHELL，而不是写死 /bin/sh：命令里的语法和 PATH
+    // 与你在终端里跑的一致。拿不到就退回 /bin/sh。
     shell: defaultShell(process.env),
     jobsDir: join(dirname(config.stateFile), "jobs"),
   });
 
-  registerNotifications(server, { session: () => session });
+  // hook 路径用 context.paseo 之外的独立 client 只做主动操作；hook 本身不依赖它。
+  registerNotifications(server, { session: () => session, feishu: channel.port, cards });
 
-  const sessionReady: Promise<SessionController | null> = (async () => {
-    // 非阻塞启动 Paseo 连接（由 paseo.onConnectionState 自动驱动观测），再载入 session 并启动飞书通道。
-    void paseo.connect();
+  void (async () => {
+    // 先连 Paseo（不阻塞），再起 session，最后连飞书：飞书消息进来时 session 必须已就绪。
+    const connection = paseo.connect();
+    void connection.then(() => {
+      if (!stopped && paseo.isReady()) session?.resumeObservation();
+    });
     logInfo("startup.session.loading", { stateFile: config.stateFile });
     const created = await createSession({
       ownerOpenId: config.ownerOpenId,
@@ -109,34 +115,24 @@ export default function contribute(server: PluginServerContext): () => Promise<v
       defaultCwd: process.cwd(),
     });
     if (stopped) {
-      return created;
+      await created.close();
+      return;
     }
     session = created;
+    if (paseo.isReady()) created.resumeObservation();
     logInfo("startup.session.ready", { agentId: idHint(created.currentScope()?.agentId) });
     await channel.start(created);
-    if (stopped) {
-      await channel.stop().catch((err) => logError("shutdown.channel", err));
-      return created;
-    }
     logInfo("startup.ready", { paseoConnected: paseo.isReady() });
-    return created;
-  })().catch((err) => {
-    logError("startup.failed", err);
-    return null;
-  });
+  })().catch((err) => logError("startup.failed", err));
 
   return () => {
-    if (cleanupPromise) return cleanupPromise;
     stopped = true;
     logInfo("shutdown.started");
-    cleanupPromise = Promise.allSettled([
+    // 关闭只有约 4 秒：并行收尾，各自吞掉错误。
+    void Promise.allSettled([
       channel.stop(),
-      (async () => {
-        const activeSession = session ?? (await sessionReady);
-        await activeSession?.close();
-        await paseo.close();
-      })(),
-    ]).then(() => undefined);
-    return cleanupPromise;
+      session?.close(),
+      paseo.close(),
+    ]);
   };
 }

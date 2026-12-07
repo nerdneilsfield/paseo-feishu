@@ -53,32 +53,22 @@ function scalar(value: unknown): string | number | undefined {
   return typeof value === "string" || typeof value === "number" ? value : undefined;
 }
 
-function errorFields(error: unknown, includeMessages: boolean): Fields {
+export function logError(event: string, error: unknown, fields: Fields = {}, sensitive: readonly string[] = []): void {
   const err = record(error);
   const cause = record(err.cause);
   const response = record(err.response ?? cause.response);
   const data = record(response.data);
   const headers = record(response.headers);
-  return {
+  write("error", event, {
+    ...fields,
     errorType: error instanceof Error ? error.name : typeof error,
     errorCode: scalar(err.code),
-    ...(includeMessages
-      ? { errorMessage: scalar(err.message) ?? (typeof error === "string" ? error : undefined) }
-      : {}),
+    errorMessage: scalar(err.message) ?? (typeof error === "string" ? error : undefined),
     causeCode: scalar(cause.code),
-    ...(includeMessages ? { causeMessage: scalar(cause.message) } : {}),
+    causeMessage: scalar(cause.message),
     httpStatus: scalar(response.status),
     apiCode: scalar(data.code),
-    ...(includeMessages ? { apiMessage: scalar(data.msg) } : {}),
+    apiMessage: scalar(data.msg),
     requestId: scalar(headers["x-tt-logid"] ?? data.log_id),
-  };
-}
-
-export function logError(event: string, error: unknown, fields: Fields = {}, sensitive: readonly string[] = []): void {
-  write("error", event, { ...fields, ...errorFields(error, true) }, sensitive);
-}
-
-/** 仅记录错误类型、状态码与请求标识等结构化元数据，不记录 error/response 文本，防回显折叠后用户消息泄露。 */
-export function logErrorMeta(event: string, error: unknown, fields: Fields = {}, sensitive: readonly string[] = []): void {
-  write("error", event, { ...fields, ...errorFields(error, false) }, sensitive);
+  }, sensitive);
 }

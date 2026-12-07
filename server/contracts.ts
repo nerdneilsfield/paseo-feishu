@@ -1,6 +1,6 @@
-import type { PaseoAgentTimelineEvent, PaseoAgentTimelineHandle, PaseoAgentTimelineSubscription, PaseoApi } from "@getpaseo/client";
-import type { PluginTurnOutcome } from "@getpaseo/plugin/server";
+import type { PaseoAgentTimelineHandle, PaseoAgentTimelineEvent, PaseoAgentTimelineSubscription } from "@getpaseo/client";
 import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 
 export interface BindingScope {
   readonly generation: number;
@@ -13,7 +13,6 @@ export type TimelinePage = Awaited<ReturnType<PaseoAgentTimelineHandle["refetch"
 
 export type TimelineEvent = PaseoAgentTimelineEvent;
 export type TimelineSubscription = PaseoAgentTimelineSubscription;
-export type TurnEndedOutcome = PluginTurnOutcome;
 
 export interface ReplyView {
   title: string;
@@ -22,6 +21,25 @@ export interface ReplyView {
   updatedAt: number;
   text: string;
   incomplete: boolean;
+}
+
+export interface LiveFinish {
+  finish(view: ReplyView, reminder: string): Promise<void>;
+}
+
+export interface LiveReplies {
+  bind(scope: BindingScope | null): void;
+  /** Failed observations retry only for explicit submissions, not startup completion. */
+  ensureReady(scope: BindingScope, retryFailed?: boolean): Promise<boolean>;
+  seal(scope: BindingScope, turnId: string | null): LiveFinish | null;
+  /** 该 scope 下是否还有未封口的轮次：决定新消息是排队还是直接发。 */
+  isTurnActive(scope: BindingScope | null): boolean;
+  /** 该 scope 最近快照或事件显示是否还有待处理的审批/提问请求。 */
+  hasPendingPermissions(scope: BindingScope | null): boolean;
+  /** 本地已受理/外部已处理某个请求时，从快照待处理缓存移除，避免阻塞后续出队。 */
+  resolvePendingPermission(requestId: string): void;
+  waiting(scope: BindingScope, question: boolean): void;
+  close(): void;
 }
 
 export interface HistoryMessage {
@@ -55,14 +73,6 @@ export interface NotifiedMarker {
 /** 去重记录的容量上限；内存与落盘用同一个值，避免只在写文件时裁剪。 */
 export const RECORD_LIMIT = 500;
 
-/** 持久化的在途发送记录：queue 含出队与空闲直发（重启放回队首幂等重放）；direct_immediate 为 steer/interrupt 直发（重启丢弃并提示重发）。 */
-export type PersistedInFlight = QueuedMessage & {
-  clientMessageId?: string;
-  origin?: "queue" | "direct_immediate";
-};
-
-export type DecidedPermissionState = "allow" | "deny" | "answered" | "resolved_elsewhere" | "unconfirmed";
-
 /** 持久化的全部内容。不得包含 transcript、权限命令全文、密码、App Secret。 */
 export interface PersistedState {
   version: 1;
@@ -74,15 +84,13 @@ export interface PersistedState {
   /** 已处理过的审批/提问 requestId → 终态；有上限。 */
   decidedPermissions: Record<
     string,
-    { decision: DecidedPermissionState; at: number }
+    { decision: "allow" | "deny" | "answered" | "resolved_elsewhere"; at: number }
   >;
   /**
    * 排队等本轮结束后再发的消息，按 agentId 分组、先进先出。
    * 上游协议没有“队列”这个概念，所以队列由本插件管理并持久化。
    */
   queue: Record<string, QueuedMessage[]>;
-  /** 已取队首、正在发送或待派发的在途排队消息，按 agentId 分组。 */
-  inFlight: Record<string, PersistedInFlight>;
   /**
    * agent 忙时新消息怎么处理。steer：插入当前轮次；interrupt：打断后发；
    * queue：等本轮结束后再发。持久化，重启后保持用户的选择。
@@ -115,14 +123,7 @@ export interface ShellJob {
   logPath: string;
   /** 结果是否已经推送过，避免重启后重复通知。 */
   notified: boolean;
-  /** starting: spawn 前预落盘占位；running: 已进入执行或已发现日志。结束后省略。 */
-  status?: "starting" | "running";
 }
-
-export type ShellStartingProbe =
-  | { kind: "recovered"; job: ShellJob }
-  | { kind: "log_only"; job: ShellJob }
-  | { kind: "missing"; job: ShellJob };
 
 /** 命中危险模式后暂存，等用户点确认。 */
 export interface PendingShellCommand {
@@ -138,27 +139,19 @@ export interface PendingShellCommand {
 /** 最多保留多少条 shell 任务记录。 */
 export const SHELL_JOB_LIMIT = 20;
 
-export type ShellKillResult =
-  | { ok: true }
-  | { ok: false; reason: "no_pid" | "mismatch" | "unverified" | "not_alive" };
-
 /**
  * 执行宿主机命令的端口。故意不放进 PaseoPort：这条路径与 daemon 无关，
  * 是插件自己开进程，混在一起会让「端口只暴露 Paseo 操作」这条约束失效。
  */
 export interface ShellPort {
-  /** 根据任务 ID 生成对应的日志文件路径（spawn 前预落盘用）。 */
-  logPath(id: string): string;
   /** 启动一条后台命令，立刻返回任务记录。 */
   start(input: { id: string; command: string; cwd: string; chatId: string }): Promise<ShellJob>;
-  /** 启动期探测重启前遗留的 starting 记录（按 .exit / .pid / .log 找回或判失联）。 */
-  probeStarting(job: ShellJob): Promise<ShellStartingProbe>;
   /** 补全任务的终态：读退出码文件，或判断进程已消失。已结束则原样返回。 */
   poll(job: ShellJob): Promise<ShellJob>;
   /** 日志尾部；超出 maxChars 时从尾部截断并注明。 */
   readTail(job: ShellJob, maxChars: number): Promise<string>;
-  /** 校验目标进程身份后结束整个进程组。 */
-  kill(job: ShellJob): Promise<ShellKillResult>;
+  /** 结束整个进程组。 */
+  kill(job: ShellJob): Promise<void>;
 }
 
 /** 命令与宿主机交互的方式：默认继承 daemon 的 shell。 */
@@ -167,10 +160,6 @@ export interface ShellConfig {
   shell: string;
   /** 日志与退出码文件的目录。 */
   jobsDir: string;
-  /** 可选覆盖平台（测试用，默认 process.platform）。 */
-  platform?: NodeJS.Platform;
-  /** 可选覆盖 /proc 目录（测试用，默认 "/proc"）。 */
-  procDir?: string;
 }
 
 /** 用户可选的消息处置方式。queue 是插件实现的，另外两个对应上游协议。 */
@@ -196,7 +185,6 @@ export function emptyState(): PersistedState {
     notified: [],
     decidedPermissions: {},
     queue: {},
-    inFlight: {},
     sendBehavior: "queue",
     shellJobs: [],
     shellPending: null,
@@ -308,41 +296,11 @@ export type PermissionDecision = "allow" | "deny";
  */
 export type ActiveTurnBehavior = "steer" | "interrupt";
 
-export interface SendOptions {
-  /** 队列出队前刷新看到仍有待处理审批/提问时放弃发送，避免服务端 clearPendingPermissions。 */
-  abortIfPendingPermissions?: boolean;
-  /** 仅当回合确认空闲且无 activeTurn 时才允许发送，避免抢跑 followUpPrompt。 */
-  requireIdle?: boolean;
-  /** 稳定客户端消息 ID（透传给 Paseo MessageReceipts 幂等去重）。 */
-  messageId?: string;
-}
-
-export type PrecheckResult =
-  | { ok: true }
-  | {
-      ok: false;
-      reason: "not_connected" | "not_found" | "archived" | "pending_permission" | "busy" | "precheck_failed";
-    };
-
 export type SendResult =
   | { ok: true }
-  | {
-      ok: false;
-      reason:
-        | "not_connected"
-        | "not_found"
-        | "archived"
-        | "rejected"
-        | "pending_permission"
-        | "busy"
-        | "precheck_failed";
-    }
+  | { ok: false; reason: "not_connected" | "not_found" | "archived" | "rejected" | "pending_permission" }
   /** 请求已发出但结果不确定（超时/断线）。调用方必须标记 unknown 且不得自动重发。 */
   | { ok: false; reason: "unknown" };
-
-export type RespondPermissionResult =
-  | { ok: true }
-  | { ok: false; reason: "not_pending" | "not_connected" | "failed" | "unconfirmed" | "unknown" };
 
 /** daemon 自身的运行状态，来自 daemon.get_status。 */
 export interface DaemonStatus {
@@ -381,8 +339,6 @@ export interface StatusSnapshot {
 export interface PaseoPort {
   /** client 当前是否已连通。未连通时所有操作应被调用方拒绝，而不是排队。 */
   isReady(): boolean;
-  /** 订阅 Paseo 连接通断变化；注册时同步或立即通知当前连接状态。 */
-  onConnectionState(listener: (connected: boolean) => void): () => void;
   /** daemon 与宿主机状态。daemon 读不到时返回 daemonError，不抛。 */
   readStatus(): Promise<StatusSnapshot>;
   listAgents(): Promise<AgentSummary[]>;
@@ -392,27 +348,13 @@ export interface PaseoPort {
   readTimeline(agentId: string, options: TimelineReadOptions): Promise<TimelinePage>;
   /** 返回 null 表示不存在。内部必须先 refresh()。 */
   refreshAgent(agentId: string): Promise<AgentSummary | null>;
-  /** 只读发送前预检：核对未归档、无待处理权限、空闲，绝不调用 handle.send()。 */
-  precheckAgent(agentId: string, options?: SendOptions): Promise<PrecheckResult>;
-  /** 直接发送（已预检且写入 inFlight 后使用）：只调用一次 handle.send()，透传稳定 messageId 供 Paseo 幂等去重。 */
-  dispatchSend(
-    agentId: string,
-    text: string,
-    behavior?: ActiveTurnBehavior,
-    messageId?: string,
-  ): Promise<SendResult>;
-  /** 预检并发送（直发与兼容调用）。 */
-  send(
-    agentId: string,
-    text: string,
-    behavior?: ActiveTurnBehavior,
-    options?: SendOptions,
-  ): Promise<SendResult>;
+  /** behavior 决定 agent 忙时这条消息的处置方式，对应上游的 activeTurnBehavior。 */
+  send(agentId: string, text: string, behavior?: ActiveTurnBehavior): Promise<SendResult>;
   respondToPermission(
     agentId: string,
     requestId: string,
     response: AgentPermissionResponse,
-  ): Promise<RespondPermissionResult>;
+  ): Promise<{ ok: true } | { ok: false; reason: "not_pending" | "not_connected" | "failed" }>;
   close(): Promise<void>;
 }
 
@@ -479,7 +421,7 @@ export interface CardBuilders {
   }): FeishuCard;
   permissionResolved(input: {
     agentTitle: string;
-    outcome: "allow" | "deny" | "answered" | "resolved_elsewhere" | "unconfirmed" | "expired";
+    outcome: "allow" | "deny" | "answered" | "resolved_elsewhere" | "expired";
     detail?: string;
   }): FeishuCard;
   notice(input: { title: string; text: string }): FeishuCard;
@@ -521,38 +463,42 @@ export type ToastType = "success" | "info" | "error" | "warning" | "loading";
 // type 而非 interface：SDK 的 CardActionResponse 是 Record<string, unknown>，interface 没有索引签名，赋不过去。
 export type CardResponse = { toast: { type: ToastType; content: string } };
 
-// ───────── session 层对外接口（channel.ts / notifications.ts / index.server.ts 调用）─────────
+// ───────── session 层对外接口（channel.ts / index.server.ts 调用）─────────
 
 export interface SessionController {
   /** 必须快速返回，不得等待 Agent turn。回复通过 FeishuPort 发出。 */
   handleText(msg: IncomingText): Promise<void>;
   /** 同步给出即时 toast；耗时处理自行放后台，完成后用 FeishuPort.updateCard 写回。 */
   handleCardAction(evt: IncomingCardAction): Promise<CardResponse>;
-  /** daemon hook：回合开始（允许 turnId=null）。由执行器按 isTrackedAgent 过滤并入步。 */
-  onTurnStarted(agentId: string, agentTitle: string, turnId: string | null): void;
-  /** daemon hook：回合结束（允许 turnId=null），携带 hookPaseo 回读最终答复。 */
-  onTurnEnded(
-    agentId: string,
+  /** 供 notifications.ts 判断事件是否属于当前绑定。 */
+  liveReplies: LiveReplies;
+  /** Startup connection completion only; session remains the observation owner. */
+  resumeObservation(): void;
+  /** 轮次结束时推进队列：一次只发一条，发不出去就留在队首。 */
+  flushQueue(agentId: string): void;
+  /** daemon 推送待处理权限/提问请求时建卡并记忙碌。 */
+  onPermissionRequested(
+    scope: BindingScope,
     agentTitle: string,
-    turnId: string | null,
-    outcome: TurnEndedOutcome,
-    hookPaseo?: PaseoApi,
-  ): void;
-  /** daemon hook：请求权限或提问（无条件投递给执行器，按当前绑定与切换逻辑处置）。 */
-  onPermissionRequested(agentId: string, agentTitle: string, permission: PendingPermission): void;
-  /** daemon hook：外部已处理权限/提问（不过滤 currentScope，按 isTrackedAgent 接纳）。 */
-  onPermissionResolved(
-    agentId: string,
-    agentTitle: string,
-    requestId: string,
-    resolution?: AgentPermissionResponse,
-  ): void;
-  /** daemon hook：会话被归档。 */
-  onAgentArchived(agentId: string, agentTitle: string): void;
+    permission: PendingPermission,
+  ): Promise<void>;
+  /** 外部（桌面端/CLI）已处理请求时，把对应请求卡置为已在 Paseo 处理。 */
+  onPermissionResolved(scope: BindingScope, agentTitle: string, requestId: string): Promise<void>;
+  /** 绑定的会话被归档时：置过期所有开放请求卡，清空并告知排队消息（不解绑）。 */
+  onAgentArchived(scope: BindingScope, agentTitle: string): Promise<void>;
   currentScope(): BindingScope | null;
-  /** 等待执行器排空（队列空、无步骤运行且无在途效果），供测试与有序检查使用。 */
-  idle(): Promise<void>;
-  /** 停止接收新事务、清理定时器并等待当前执行器步骤及在途写盘完成。 */
+  isCurrentScope(scope: BindingScope): boolean;
+  /** 通知/审批幂等记录。返回 true 表示首次（应当发送），false 表示已处理过。 */
+  markNotified(key: string): Promise<boolean>;
+  /**
+   * origin 区分来源：本地正在提交时，外部的 resolved 事件不应把这次审批记成“已在别处处理”。
+   */
+  markPermissionDecided(
+    requestId: string,
+    decision: "allow" | "deny" | "answered" | "resolved_elsewhere",
+    origin?: "local" | "external",
+  ): Promise<boolean>;
+  /** 停止接收新事务并等待在途写盘完成。 */
   close(): Promise<void>;
 }
 
@@ -581,30 +527,6 @@ export interface SessionDeps {
   defaultCwd: string;
   /** 后台任务的结果轮询周期，默认 2 秒。测试用它把等待压到毫秒级。 */
   shellPollMs?: number;
-  /** 权限/提问解决后确认未开启 followUpPrompt 再尝试出队的等待窗口，默认 1500ms。 */
-  idleFlushDelayMs?: number;
-  /** 单次快照读取超时，默认 20 秒。 */
-  readTimelineTimeoutMs?: number;
-  /** 最终正文回读超时，默认 15 秒。 */
-  readFinalTextTimeoutMs?: number;
-  /** 回复卡写/更新超时，默认 15 秒。 */
-  cardWriteTimeoutMs?: number;
-  /** 选择卡写入超时，默认 10 秒。 */
-  pickerWriteTimeoutMs?: number;
-  /** 订阅握手就绪超时，默认 10 秒。 */
-  observationReadyTimeoutMs?: number;
-  /** 历史单页读取超时，默认 10 秒。 */
-  historyPageTimeoutMs?: number;
-  /** 出队遇忙/待审批退避，默认 500ms。 */
-  advanceBusyBackoffMs?: number;
-  /** 出队预检异常退避，默认 1500ms。 */
-  advancePrecheckBackoffMs?: number;
-  /** 出队关键写盘失败退避，默认 2000ms。 */
-  advanceSaveBackoffMs?: number;
-  /** 回复卡最小写卡间隔，默认 1000ms。 */
-  cardWriteIntervalMs?: number;
-  /** 快照读取最小间隔，默认 1000ms。 */
-  timelineReadIntervalMs?: number;
   /** 测试注入时钟。 */
   now?: () => number;
 }
@@ -612,6 +534,8 @@ export interface SessionDeps {
 export interface NotificationDeps {
   /** session 尚未就绪时返回 null，此时 hook 直接忽略事件。 */
   session: () => SessionController | null;
+  feishu: FeishuPort;
+  cards: CardBuilders;
 }
 
 // ───────── 配置（index.server.ts 读取并注入）─────────

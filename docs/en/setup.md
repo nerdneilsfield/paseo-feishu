@@ -176,7 +176,6 @@ paseo plugin logs paseo-feishu
 | The bot replies "Paseo 未连接，消息未发送" (Paseo not connected, message not sent) | The plugin cannot reach the daemon: wrong address, wrong password, or the daemon just restarted | Check `PASEO_URL` and `PASEO_PASSWORD`, and read the connection error in the log. |
 | The bot replies "发送结果不确定，请到 Paseo 核对，未自动重发" (result uncertain) | The message was submitted but the plugin received no confirmation | Look at the agent's conversation in Paseo and decide whether to resend. |
 | The bot replies "当前会话不可用（不存在或已归档）…" (session unavailable) | The bound agent was deleted or archived | Select a session again. |
-| A card says "卡片已过期，请重新打开" (card expired) | You clicked an old card | Send `/sessions` to get a new one. |
 | An approval click returns "审批未成功（failed）…" | After submitting, Paseo still lists the request as pending | Check in Paseo. A second click on the same card takes the "already handled" path and does not submit again. |
 
 The plugin's log code does not write the App Secret, the Paseo password, or message text. Error lines include the message of the underlying library error, so review a log before you share it.

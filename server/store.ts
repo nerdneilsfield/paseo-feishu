@@ -26,11 +26,6 @@ const queuedSchema = z.object({
   at: z.number(),
 });
 
-const inFlightSchema = queuedSchema.extend({
-  clientMessageId: z.string().optional(),
-  origin: z.enum(["queue", "direct_immediate"]).optional(),
-});
-
 const shellJobSchema = z.object({
   id: z.string(),
   command: z.string(),
@@ -42,7 +37,6 @@ const shellJobSchema = z.object({
   pid: z.number().nullable(),
   logPath: z.string(),
   notified: z.boolean(),
-  status: z.enum(["starting", "running"]).optional(),
 });
 
 const pendingShellSchema = z.object({
@@ -58,7 +52,6 @@ const stateSchema = z.object({
   version: z.literal(1),
   binding: bindingSchema.nullable(),
   queue: z.record(z.string(), z.array(queuedSchema)).optional(),
-  inFlight: z.record(z.string(), inFlightSchema).optional(),
   sendBehavior: z.enum(["steer", "interrupt", "queue"]).optional(),
   shellJobs: z.array(shellJobSchema).optional(),
   shellPending: pendingShellSchema.nullable().optional(),
@@ -67,7 +60,7 @@ const stateSchema = z.object({
   decidedPermissions: z.record(
     z.string(),
     z.object({
-      decision: z.enum(["allow", "deny", "answered", "resolved_elsewhere", "unconfirmed"]),
+      decision: z.enum(["allow", "deny", "answered", "resolved_elsewhere"]),
       at: z.number(),
     }),
   ),
@@ -84,7 +77,6 @@ function trimState(state: PersistedState): PersistedState {
     version: 1,
     binding: state.binding ? { ...state.binding, pickerWorkspaceId: state.binding.pickerWorkspaceId ?? null } : null,
     queue: state.queue,
-    inFlight: state.inFlight,
     sendBehavior: state.sendBehavior,
     shellJobs: state.shellJobs.slice(-SHELL_JOB_LIMIT),
     shellPending: state.shellPending,
@@ -114,11 +106,10 @@ export function createFileStore(filePath: string): Store {
       }
       const checked = stateSchema.safeParse(parsed);
       if (!checked.success) throw new StoreCorruptError(filePath, checked.error);
-      // 旧状态文件没有 queue / inFlight 字段：补成空容器，不要让升级后第一次启动失败。
+      // 旧状态文件没有 queue 字段：补成空队列，不要让升级后第一次启动失败。
       return {
         ...checked.data,
         queue: checked.data.queue ?? {},
-        inFlight: checked.data.inFlight ?? {},
         sendBehavior: checked.data.sendBehavior ?? "queue",
         shellJobs: checked.data.shellJobs ?? [],
         shellPending: checked.data.shellPending ?? null,
