@@ -82,16 +82,15 @@ After a message is sent to the agent, the bot replies with one of four results:
 | Card | Title | Buttons |
 | --- | --- | --- |
 | Session picker | Paseo · 选择会话 | One **切换** (switch) per unbound agent, a **当前** (current) label in that place for the bound agent; **上一页** (previous) and **下一页** (next); **刷新** (refresh). |
-| Current session | Paseo · 当前会话 | **选择会话** (choose session), **历史** (history), **命令说明** (commands). |
-| Help | Paseo · 帮助 | The local navigation buttons. |
-| Commands | Paseo · 命令说明 | The command list, plus **帮助** (help) and the other local navigation buttons. |
-| Status | Paseo · 状态 | **刷新** (refresh), **选择会话** (session picker), and local navigation. |
+| Current session | Paseo · 当前会话 | Choose a session, read history, refresh or return to Help. |
+| Help | Paseo · 帮助 | Open `/help` to choose a session, view status, history, queued messages or shell jobs, check the host overview, or change how busy sessions handle messages. |
+| Commands | Paseo · 命令说明 | Read the command list, choose a session or return to Help. |
 | History | Paseo · 会话历史（摘录） | **更早** (earlier, when available), **回到最新** (latest), and local navigation. |
 | Approval / Plan / Mode | Paseo · 审批请求 / Paseo · 计划审阅 / Paseo · 模式切换 | Action buttons (synthesizes default allow/deny when omitted, or renders 3+ actions; plan cards include a truncated plan excerpt). |
 | Question | Paseo · 提问 | Single-select option buttons (plus inline custom-answer `form` when `allowOther` is true) + skip/cancel; multi-select, free text, or multi-question render a Card 2.0 `form` with submit + an external skip/cancel button. |
 | Handled / Expired | Paseo · 已处理 / Paseo · 请求已过期 | None. |
 
-Buttons use at most two equal-width columns per row. A single button fills its row, with the native centered label. Deny is a plain button, not a red one: declining is the safe exit, so emphasis stays on the action that actually runs something. Local navigation never points back at the card it is on: the current-session card has no **状态** (status) button, and the commands card returns to the help card with **帮助**.
+The two-column menu updates in place. Tap **返回帮助** to go back. If an action takes time, wait for the original card to update. Expand long replies, shell output or **近期工具** to see more. Tool details show only names and statuses. The short end-of-turn reminder is separate so you can notice completion without reopening the card.
 
 Session selection takes two levels: pick a workspace, then a session inside it. A single flat list grows harder to search as sessions accumulate, and Paseo itself is project → workspace → agent, so the Feishu side keeps the same shape.
 

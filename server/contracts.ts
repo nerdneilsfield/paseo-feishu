@@ -18,6 +18,7 @@ export interface ReplyView {
   title: string;
   phase: string;
   reason?: string;
+  tools?: string[];
   updatedAt: number;
   text: string;
   incomplete: boolean;
@@ -375,7 +376,7 @@ export interface FeishuPort {
 
 export interface CardBuilders {
   reply(input: ReplyView): FeishuCard;
-  help(input: { commands: boolean }): FeishuCard;
+  help(input: { commands: boolean; queue?: string; jobs?: string; behavior?: SendBehavior }): FeishuCard;
   history(input: { agent: AgentSummary; messages: HistoryMessage[]; hasOlder: boolean }): FeishuCard;
   /** 一屏状态：daemon、宿主机、所有会话。不改变绑定。 */
   overview(input: {
@@ -429,15 +430,19 @@ export interface CardBuilders {
 
 // ───────── 卡片动作（channel.ts 解析后交给 session.ts）─────────
 
+export const DESTINATIONS = ["sessions", "status", "overview", "history", "help", "commands", "jobs", "queue", "behavior"] as const;
+export type Destination = typeof DESTINATIONS[number];
+
 export type CardAction =
-  | { action: "navigate"; destination: "sessions" | "status" | "overview" | "history" | "help" | "commands" }
+  | { action: "navigate"; destination: Destination }
+  | { action: "set_behavior"; value: SendBehavior }
   | { action: "history_page"; latest: boolean }
   | { action: "select_workspace"; workspaceId: string; pickerRevision: number }
-  | { action: "back_workspaces"; pickerRevision: number }
+  | { action: "back_workspaces"; page?: number; pickerRevision: number }
   | { action: "shell_confirm"; id: string }
   | { action: "shell_cancel"; id: string }
   | { action: "select_agent"; agentId: string; pickerRevision: number }
-  | { action: "refresh_agents"; pickerRevision: number }
+  | { action: "refresh_agents"; page?: number; pickerRevision: number }
   | { action: "page_agents"; page: number; pickerRevision: number }
   | { action: "permission_action"; t: string }
   | { action: "question_option"; t: string }
@@ -461,7 +466,7 @@ export interface IncomingCardAction {
 /** 卡片点击的同步响应：必须在 3 秒内由 channel.ts 返回，耗时工作放后台。 */
 export type ToastType = "success" | "info" | "error" | "warning" | "loading";
 // type 而非 interface：SDK 的 CardActionResponse 是 Record<string, unknown>，interface 没有索引签名，赋不过去。
-export type CardResponse = { toast: { type: ToastType; content: string } };
+export type CardResponse = { card?: { type: "raw"; data: FeishuCard }; toast: { type: ToastType; content: string } };
 
 // ───────── session 层对外接口（channel.ts / index.server.ts 调用）─────────
 

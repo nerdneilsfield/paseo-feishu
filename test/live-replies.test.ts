@@ -547,11 +547,15 @@ describe("tool phase does not stick", () => {
     // 快照尾部就是未完成的工具调用：卡片应显示“正在使用工具”
     const t = setup(page("", { entries: [
       { provider: "codex", turnId: "t", timestamp: "n", seqStart: 1, seqEnd: 1, sourceSeqRanges: [], collapsed: [],
-        item: { type: "tool_call", status: "running" } },
+        item: { type: "tool_call", name: "read_file", status: "running", detail: "private arguments" } },
     ] } as never));
     t.established.resolve(); await flush();
     await vi.advanceTimersByTimeAsync(1200);
-    expect(JSON.stringify(t.feishu.sendCard.mock.calls.at(-1))).toContain("正在使用工具");
+    const progress = JSON.stringify(t.feishu.sendCard.mock.calls.at(-1));
+    expect(progress).toContain("正在使用工具");
+    expect(progress).toContain("collapsible_panel");
+    expect(progress).toContain("read_file");
+    expect(progress).not.toContain("private arguments");
 
     // 工具跑完后正文继续产出：阶段必须回到“处理中”，不能一直粘在工具上
     t.read.mockResolvedValue(page("工具结果已拿到"));

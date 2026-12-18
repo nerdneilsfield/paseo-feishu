@@ -5,6 +5,7 @@ import type {
   AgentSummary,
   BindingScope,
   CardAction,
+  Destination,
   CardResponse,
   FeishuCard,
   IncomingCardAction,
@@ -171,8 +172,21 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return { toast: { type, content } };
   }
 
+  type Target = { messageId: string; response: CardResponse };
+
+  async function navigationError(chatId: string, target: Target | undefined, message: string): Promise<void> {
+    if (target) target.response = toast("warning", message);
+    else await safeSendText(chatId, message);
+  }
+
+  async function deliver(chatId: string, card: FeishuCard, target?: Target): Promise<string> {
+    if (!target) return feishu.sendCard(chatId, card);
+    target.response = { ...toast("success", "已更新"), card: { type: "raw", data: card } };
+    return target.messageId;
+  }
+
   // 发出新的选择卡：revision +1，记录新 pickerMessageId。本条触发文本不转发。
-  async function sendPicker(chatId: string, page = 0): Promise<void> {
+  async function sendPicker(chatId: string, page = 0, target?: Target): Promise<void> {
     if (switching) {
       await safeSendText(chatId, "切换中，请稍后选择会话。");
       return;
@@ -197,7 +211,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const card = cards.workspacePicker({ workspaces, page, pickerRevision: nextRev, currentAgentId, connected: ok });
     let messageId: string;
     try {
-      messageId = await feishu.sendCard(chatId, card);
+      messageId = await deliver(chatId, card, target);
     } catch (err) {
       logErr(`sendCard to ${short(chatId)}`, err);
       return;
@@ -224,29 +238,17 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
    * 第二层：展开某个 workspace 下的会话。缓存最近一次列举，
    * 点「展开」时不必再问 daemon（回调只有 3 秒）。
    */
-  async function sendSessionPicker(chatId: string, workspaceId: string, messageId: string, rev: number): Promise<void> {
+  async function openWorkspace(workspaceId: string, messageId: string, rev: number): Promise<CardResponse> {
+    const epoch = nextCardEpoch();
     const workspaces = workspaceCache ?? (paseo.isReady() ? await paseo.listWorkspaces().catch(() => []) : []);
+    if (closed || epoch !== sessionCardEpoch) return toast("info", "选择已变更");
     setWorkspaceCache(workspaces);
-    if (closed) return;
     const workspace = workspaces.find((w) => w.id === workspaceId);
-    if (!workspace) {
-      await safeSendText(chatId, "这个 workspace 已不可用，请重新打开选择卡。");
-      return;
-    }
-    // 先画卡再记层级：层级落盘即代表这次绘制已经结束（成功或失败），
-    // 否则「刷新留在原层」可能和用户眼前那张卡不一致。
-    await paintSessionCard(
-      nextCardEpoch(),
-      messageId,
-      cards.sessionPicker({
-        workspace,
-        workspaces,
-        pickerRevision: rev,
-        currentAgentId: state.binding?.agentId ?? null,
-        connected: paseo.isReady(),
-      }),
-      generation,
-    );
+    if (!workspace) return toast("warning", "这个 workspace 已不可用，请刷新。");
+    const card = cards.sessionPicker({
+      workspace, workspaces, pickerRevision: rev,
+      currentAgentId: state.binding?.agentId ?? null, connected: paseo.isReady(),
+    });
     if (state.binding && state.binding.pickerMessageId === messageId) {
       state.binding = { ...state.binding, pickerWorkspaceId: workspaceId };
       try {
@@ -255,74 +257,70 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         logErr("save picker level", err);
       }
     }
+    return { ...toast("success", "已打开会话列表"), card: { type: "raw", data: card } };
   }
 
-  async function sendNavigationCard(chatId: string, card: FeishuCard, expectedGeneration = generation): Promise<void> {
-    if (closed || expectedGeneration !== generation) return;
-    await feishu.sendCard(chatId, card);
-  }
-
-  async function sendStatus(chatId: string): Promise<void> {
+  async function sendStatus(chatId: string, target?: Target): Promise<void> {
     const scope = currentScope();
     if (!scope) {
-      await safeSendText(chatId, switching ? "切换中，请稍后查询状态。" : "当前未绑定会话，请先选择会话。");
+      await navigationError(chatId, target, switching ? "切换中，请稍后查询状态。" : "当前未绑定会话，请先选择会话。");
       return;
     }
     if (!paseo.isReady()) {
-      await safeSendText(chatId, "Paseo 未连接，无法读取当前会话状态。");
+      await navigationError(chatId, target, "Paseo 未连接，无法读取当前会话状态。");
       return;
     }
     try {
       const agent = await paseo.refreshAgent(scope.agentId);
       if (!isCurrentScope(scope)) return;
       if (!agent || agent.archived) {
-        await safeSendText(chatId, "当前会话不可用（不存在或已归档），请重新选择会话。");
+        await navigationError(chatId, target, "当前会话不可用（不存在或已归档），请重新选择会话。");
         return;
       }
-      await sendNavigationCard(chatId, cards.current({ agent }), scope.generation);
+      await deliver(chatId, cards.current({ agent }), target);
     } catch (err) {
       logErr("read status", err);
-      if (isCurrentScope(scope)) await safeSendText(chatId, "状态读取失败，请稍后重试。");
+      if (isCurrentScope(scope)) await navigationError(chatId, target, "状态读取失败，请稍后重试。");
     }
   }
 
-  function sendHistory(chatId: string, more: boolean): Promise<void> {
+  function sendHistory(chatId: string, more: boolean, target?: Target): Promise<void> {
     const requestedGeneration = generation;
     const work = historyChain.then(async () => {
       if (closed || requestedGeneration !== generation) return;
       const scope = currentScope();
       if (!scope) {
-        await safeSendText(chatId, switching ? "切换中，请稍后重新查询历史。" : "当前未绑定会话，请先选择会话。");
+        await navigationError(chatId, target, switching ? "切换中，请稍后重新查询历史。" : "当前未绑定会话，请先选择会话。");
         return;
       }
       if (more && !history) {
-        await safeSendText(chatId, "尚无历史位置，请先发送 /history。");
+        await navigationError(chatId, target, "尚无历史位置，请先发送 /history。");
         return;
       }
       if (!paseo.isReady()) {
-        await safeSendText(chatId, "Paseo 未连接，历史未读取。");
+        await navigationError(chatId, target, "Paseo 未连接，历史未读取。");
         return;
       }
       try {
         const agent = await paseo.refreshAgent(scope.agentId);
         if (!isCurrentScope(scope)) return;
         if (!agent || agent.archived) {
-          await safeSendText(chatId, "当前会话不可用（不存在或已归档），无法读取历史。");
+          await navigationError(chatId, target, "当前会话不可用（不存在或已归档），无法读取历史。");
           return;
         }
         const candidate = await readHistory(paseo, scope, more ? history!.position : null, () => isCurrentScope(scope));
         if (!candidate) return;
-        const messageId = await feishu.sendCard(chatId, cards.history({
+        const messageId = await deliver(chatId, cards.history({
           agent, messages: candidate.messages,
           hasOlder: candidate.position.hasOlder || candidate.position.buffer.length > 0,
-        }));
+        }), target);
         if (!isCurrentScope(scope)) return;
         history = { position: candidate.position, messageId, chatId };
       } catch (err) {
         if (!isCurrentScope(scope)) return;
         if (err instanceof HistoryReadError && err.invalidCursor) history = null;
         // SDK/network errors may contain transcript text; never log their raw message.
-        await safeSendText(chatId, err instanceof HistoryReadError ? err.message : "历史读取或发送失败，位置未推进，请稍后重试。");
+        await navigationError(chatId, target, err instanceof HistoryReadError ? err.message : "历史读取或发送失败，位置未推进，请稍后重试。");
       }
     });
     historyChain = work.catch(() => undefined);
@@ -447,7 +445,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   async function handleShellCommand(chatId: string, rest: string): Promise<void> {
     if (rest === "") {
-      await listShellJobs(chatId);
+      await safeSendText(chatId, shellJobsText());
       return;
     }
     const [word, ...tail] = rest.split(/\s+/);
@@ -496,18 +494,17 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     await startShellJob(chatId, rest, cwd);
   }
 
-  async function listShellJobs(chatId: string): Promise<void> {
+  function shellJobsText(): string {
     const recent = state.shellJobs.slice(-5).reverse();
     const usage = "用法：/shell <命令>｜/shell log <id>｜/shell kill <id>";
     if (recent.length === 0) {
-      await safeSendText(chatId, `还没有 shell 任务。\n${usage}`);
-      return;
+      return `还没有 shell 任务。\n${usage}`;
     }
     const lines = recent.map((j) => {
       const state = j.endedAt === null ? "运行中" : j.exitCode === null ? "已结束（无退出码）" : `退出码 ${j.exitCode}`;
       return `#${j.id} ${state}｜${j.command.replace(/\s+/g, " ").slice(0, 60)}`;
     });
-    await safeSendText(chatId, `最近 ${recent.length} 条：\n${lines.join("\n")}\n\n${usage}`);
+    return `最近 ${recent.length} 条：\n${lines.join("\n")}\n\n${usage}`;
   }
 
   async function handleShellConfirm(evt: IncomingCardAction, id: string, approve: boolean): Promise<CardResponse> {
@@ -553,12 +550,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         await safeSendText(chatId, "用法：/behavior queue|steer|interrupt");
         return;
       }
-      state.sendBehavior = value;
-      try {
-        await enqueueSave();
-      } catch (err) {
-        logErr("save send behavior", err);
-      }
+      await setBehavior(value);
       await safeSendText(chatId, `已切换为：${BEHAVIOR_LABEL[value]}`);
       return;
     }
@@ -583,15 +575,25 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       await safeSendText(chatId, "用法：/queue 或 /queue clear");
       return;
     }
-    const queue = queueFor(agentId);
-    if (queue.length === 0) {
-      await safeSendText(chatId, `队列为空。当前方式：${BEHAVIOR_LABEL[state.sendBehavior]}`);
-      return;
+    await safeSendText(chatId, queueText(agentId));
+  }
+
+  async function setBehavior(value: SendBehavior): Promise<void> {
+    state.sendBehavior = value;
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save send behavior", err);
     }
+  }
+
+  function queueText(agentId: string): string {
+    const queue = queueFor(agentId);
+    if (!queue.length) return `队列为空。当前方式：${BEHAVIOR_LABEL[state.sendBehavior]}`;
     const lines = queue
       .map((q, i) => `${i + 1}. ${q.text.replace(/\s+/g, " ").slice(0, 80)}`)
       .join("\n");
-    await safeSendText(chatId, `排队中 ${queue.length} 条（本轮结束后逐条发送）：\n${lines}\n\n用 /queue clear 清空。`);
+    return `排队中 ${queue.length} 条（本轮结束后逐条发送）：\n${lines}\n\n用 /queue clear 清空。`;
   }
 
   /** 当前绑定对应的队列（按 agentId），没有就是空数组。 */
@@ -667,7 +669,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   /** 状态页：只读，不改绑定。daemon + 宿主机 + 会话三层一起看。 */
-  async function sendOverview(chatId: string): Promise<void> {
+  async function sendOverview(chatId: string, target?: Target): Promise<void> {
     const expectedGeneration = generation;
     // listAgents 与 readStatus 互相独立，串行只是白白多等一轮。
     let status: StatusSnapshot;
@@ -684,11 +686,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       ]);
     } catch (err) {
       logErr("overview", err);
-      await safeSendText(chatId, "状态读取失败，请稍后重试。");
+      await navigationError(chatId, target, "状态读取失败，请稍后重试。");
       return;
     }
     if (closed || expectedGeneration !== generation) return;
-    await sendNavigationCard(
+    await deliver(
       chatId,
       cards.overview({
         agents,
@@ -696,18 +698,31 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         boundChatId: state.binding?.chatId ?? null,
         status,
       }),
-      expectedGeneration,
+      target,
     );
   }
 
-  async function navigate(chatId: string, destination: "sessions" | "status" | "overview" | "history" | "help" | "commands"): Promise<void> {
+  async function navigate(chatId: string, destination: Destination, target?: Target): Promise<void> {
     switch (destination) {
-      case "sessions": return sendPicker(chatId);
-      case "overview": return sendOverview(chatId);
-      case "status": return sendStatus(chatId);
-      case "history": return sendHistory(chatId, false);
+      case "sessions": return sendPicker(chatId, 0, target);
+      case "overview": return sendOverview(chatId, target);
+      case "status": return sendStatus(chatId, target);
+      case "history": return sendHistory(chatId, false, target);
+      case "jobs":
+        await deliver(chatId, cards.help({ commands: false, jobs: shellJobsText() }), target);
+        return;
+      case "queue": {
+        const id = state.binding?.agentId;
+        const queue = id ? queueText(id) : "当前未绑定会话，没有队列。";
+        await deliver(chatId, cards.help({ commands: false, queue }), target);
+        return;
+      }
+      case "behavior": {
+        await deliver(chatId, cards.help({ commands: false, behavior: state.sendBehavior }), target);
+        return;
+      }
       case "help":
-      case "commands": return sendNavigationCard(chatId, cards.help({ commands: destination === "commands" }));
+      case "commands": await deliver(chatId, cards.help({ commands: destination === "commands" }), target);
     }
   }
 
@@ -1457,30 +1472,27 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (closed) return toast("error", "服务已关闭");
     const action = evt.action;
     switch (action.action) {
-      case "navigate": {
-        runBackground(navigate(evt.chatId, action.destination), "navigate");
-        return toast("loading", "正在打开…");
-      }
+      case "navigate":
+      case "set_behavior":
       case "history_page":
-        runBackground(sendHistory(evt.chatId, !action.latest), "history_page");
-        return toast("loading", "正在读取历史…");
-      case "select_workspace": {
-        const binding = state.binding;
-        if (binding && evt.chatId !== binding.chatId) return toast("error", "无操作权限");
-        if (!binding) {
-          return toast("warning", "卡片已过期，请重新打开");
-        }
-        runBackground(sendSessionPicker(evt.chatId, action.workspaceId, evt.messageId, action.pickerRevision), "select_workspace");
-        return toast("loading", "正在打开…");
-      }
+      case "select_workspace":
       case "back_workspaces": {
         const binding = state.binding;
         if (binding && evt.chatId !== binding.chatId) return toast("error", "无操作权限");
-        if (!binding) {
+        if (!binding && (action.action === "select_workspace" || action.action === "back_workspaces")) {
           return toast("warning", "卡片已过期，请重新打开");
         }
-        runBackground(sendPicker(evt.chatId), "back_workspaces");
-        return toast("loading", "正在返回…");
+        if (switching) return toast("loading", "正在切换，请稍候");
+        if (action.action === "select_workspace") return openWorkspace(action.workspaceId, evt.messageId, action.pickerRevision);
+        nextCardEpoch();
+        const target = { messageId: evt.messageId, response: toast("info", "未更新卡片") };
+        if (action.action === "history_page") await sendHistory(evt.chatId, !action.latest, target);
+        else if (action.action === "back_workspaces") await sendPicker(evt.chatId, action.page, target);
+        else if (action.action === "set_behavior") {
+          await setBehavior(action.value);
+          await navigate(evt.chatId, "behavior", target);
+        } else await navigate(evt.chatId, action.destination, target);
+        return target.response;
       }
       case "select_agent":
         return handleSelect(evt, action.agentId, action.pickerRevision);
@@ -1489,7 +1501,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       case "shell_cancel":
         return handleShellConfirm(evt, action.id, false);
       case "refresh_agents":
-        return handlePickerRefresh(evt, action.pickerRevision, 0);
+        return handlePickerRefresh(evt, action.pickerRevision, action.page ?? 0);
       case "page_agents":
         return handlePickerRefresh(evt, action.pickerRevision, action.page);
       case "permission_action":

@@ -242,22 +242,12 @@ async function selectAction(
   const workspaces = await fx.paseo.listWorkspaces();
   const holder = workspaces.find((w) => w.agents.some((a) => a.id === agentId));
   if (!holder) throw new Error(`no workspace holds ${agentId}`);
-  // 展开前后各记一次写入数：展开自己会画一次卡，而用例关心的是「选会话」那一次。
-  const before = fx.feishu.updates.length;
   const expanded = await fx.session.handleCardAction({
     messageId: picker.messageId,
     chatId: CHAT,
     action: { action: "select_workspace", workspaceId: holder.id, pickerRevision: picker.revision },
   });
-  if (expanded.toast.type !== "loading") throw new Error(`expand failed: ${expanded.toast.content}`);
-  // 层级落盘发生在画卡之后：等它，就等于等这次展开的卡片写入结束。
-  await vi.waitFor(async () => {
-    const level = (await createFileStore(fx.storePath).load()).binding?.pickerWorkspaceId ?? null;
-    expect(level).toBe(holder.id);
-  });
-  // 展开是这次点击的第一步，不是用例关心的那一次更新：把它移出记录，
-  // 后面的断言仍然可以按「选一次会话 = 一次卡片更新」来读。
-  if (fx.feishu.updates.length > before) fx.feishu.updates.pop();
+  expect(expanded.card).toMatchObject({ type: "raw", data: { kind: "sessionPicker" } });
   return {
     messageId: picker.messageId,
     chatId: CHAT,
@@ -426,8 +416,9 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
     const picker = await currentPicker(fx);
     let release!: (v: AgentSummary | null) => void;
     fx.paseo.refreshBehavior = () => new Promise<AgentSummary | null>((res) => void (release = res));
-    const r1 = await fx.session.handleCardAction(await selectAction(fx, picker, "a2"));
-    const r2 = await fx.session.handleCardAction(await selectAction(fx, picker, "a2"));
+    const action = await selectAction(fx, picker, "a2");
+    const r1 = await fx.session.handleCardAction(action);
+    const r2 = await fx.session.handleCardAction(action);
     expect(r1.toast.type).toBe("loading");
     expect(r2.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.paseo.refreshCalls).toHaveLength(1));
@@ -1228,8 +1219,8 @@ async function boundFixture(): Promise<Fixture> {
   return fx;
 }
 
-function historyMessages(fx: Fixture): Array<{ text: string; seqStart: number }> {
-  const messages = fx.feishu.cards.at(-1)!.card.messages as Array<{ text: string }>;
+function historyMessages(fx: Fixture, card = fx.feishu.cards.at(-1)!.card): Array<{ text: string; seqStart: number }> {
+  const messages = card.messages as Array<{ text: string }>;
   return messages.map(message => ({ ...message, seqStart: Number(message.text.replace("message-", "")) }));
 }
 
@@ -1270,10 +1261,31 @@ describe("local navigation and history", () => {
   it("help buttons share navigation without manufacturing deliveries", async () => {
     const fx = await setup();
     await fx.session.handleText(text({ messageId: "help", text: "/help" }));
-    await fx.session.handleCardAction({ messageId: "picker-1", chatId: CHAT, action: { action: "navigate", destination: "commands" } });
-    await vi.waitFor(() => expect(fx.feishu.cards).toHaveLength(2));
-    expect(fx.feishu.cards[1]!.card).toMatchObject({ kind: "help", commands: true });
+    const response = await fx.session.handleCardAction({ messageId: "picker-1", chatId: CHAT, action: { action: "navigate", destination: "commands" } });
+    expect(fx.feishu.cards).toHaveLength(1);
+    expect(response.card?.data).toMatchObject({ kind: "help", commands: true });
     expect(Object.keys((await createFileStore(fx.storePath).load()).deliveries)).toEqual(["help"]);
+    expect(fx.paseo.sends).toHaveLength(0);
+  });
+
+  it("reuses the help message across picker levels, back and behavior changes", async () => {
+    const fx = await setup([agent({ id: "a1" })]);
+    await fx.session.handleText(text({ text: "/help" }));
+    const click = (action: IncomingCardAction["action"]) =>
+      fx.session.handleCardAction({ messageId: "picker-1", chatId: CHAT, action });
+    const picker = await click({ action: "navigate", destination: "sessions" });
+    expect(picker.card?.data.kind).toBe("workspacePicker");
+    const workspaceId = (await fx.paseo.listWorkspaces())[0]!.id;
+    const opened = await click({ action: "select_workspace", workspaceId, pickerRevision: 1 });
+    expect(opened.card?.data.kind).toBe("sessionPicker");
+    const back = await click({ action: "back_workspaces", pickerRevision: 1 });
+    expect(back.card?.data.kind).toBe("workspacePicker");
+    expect((await click({ action: "navigate", destination: "help" })).card?.data.kind).toBe("help");
+    expect((await click({ action: "set_behavior", value: "steer" })).card?.data.behavior).toBe("steer");
+    expect((await click({ action: "navigate", destination: "status" })).toast.type).toBe("warning");
+    expect(fx.feishu.cards).toHaveLength(1);
+    expect(fx.feishu.texts).toHaveLength(0);
+    expect(fx.feishu.updates).toHaveLength(0);
     expect(fx.paseo.sends).toHaveLength(0);
   });
 
@@ -1320,9 +1332,9 @@ describe("local navigation and history", () => {
     const send = vi.spyOn(fx.feishu, "sendCard").mockRejectedValueOnce(new Error("failed"));
     await fx.session.handleText(text({ text: "/history more" }));
     expect(fx.feishu.texts.at(-1)!.text).toContain("位置未推进");
-    expect((await fx.session.handleCardAction(action)).toast.type).toBe("loading");
-    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
-    await vi.waitFor(() => expect(historyMessages(fx).map((m) => m.seqStart)).toEqual([6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+    const response = await fx.session.handleCardAction(action);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(historyMessages(fx, response.card!.data).map((m) => m.seqStart)).toEqual([6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     expect(fx.paseo.timelineCalls).toHaveLength(1);
   });
 
@@ -1336,9 +1348,9 @@ describe("local navigation and history", () => {
     gate.resolve(timelinePage(Array.from({ length: 25 }, (_, i) => timelineEntry(i + 1))));
     await Promise.all([first, second]);
     expect(historyMessages(fx).map((m) => m.seqStart)).toEqual([6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-    await fx.session.handleCardAction(historyAction(fx, true));
+    const latest = await fx.session.handleCardAction(historyAction(fx, true));
     await vi.waitFor(() => expect(fx.paseo.timelineCalls).toHaveLength(2));
-    await vi.waitFor(() => expect(historyMessages(fx)[0]!.seqStart).toBe(16));
+    expect(historyMessages(fx, latest.card!.data)[0]!.seqStart).toBe(16);
     expect(fx.paseo.timelineCalls[1]!.direction).toBe("tail");
   });
 

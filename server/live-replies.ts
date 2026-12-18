@@ -204,18 +204,21 @@ export function createLiveReplies(deps: {
       if (turn && !turn.sealed) {
         const entries = [...page.entries].sort((a, b) => a.seqStart - b.seqStart);
         const publicEntries = entries.filter(e => e.item.type === "assistant_message");
-        const text = turn.id ? publicEntries.filter(e => e.turnId === turn!.id).map(e => e.item.type === "assistant_message" ? e.item.text : "").join("") : "";
+        const current = turn.id ? entries.filter(e => e.turnId === turn!.id) : [];
+        const text = current.map(e => e.item.type === "assistant_message" ? e.item.text : "").join("");
         const first = entries[0];
         const incomplete = !turn.id || publicEntries.some(e => !e.turnId) || page.gap || page.reset || page.staleCursor || page.hasNewer || (page.hasOlder && (!first || first.turnId === turn.id));
         const pending = page.agent?.pendingPermissions;
         // 工具阶段不能粘住：只有快照里最后一个活动项仍是未完成的工具调用，
         // 才显示“正在使用工具”。否则工具早跑完、正文一直在长，标题却还写着在跑工具。
-        const lastActive = entries.at(-1)?.item;
-        const toolRunning = lastActive?.type === "tool_call" && lastActive.status !== "completed";
+        const tools = current.flatMap(({ item }) => item.type === "tool_call"
+          ? [`${item.name} · ${item.status}`] : []).slice(-6);
+        const lastActive = current.at(-1)?.item;
+        const toolRunning = lastActive?.type === "tool_call" && lastActive.status === "running";
         const phase = pending?.length
           ? pending.some(p => p.kind === "question") ? "等待回答" : "等待授权"
           : toolRunning ? "正在使用工具" : "处理中";
-        turn.view = { ...turn.view, phase, title: page.agent?.title ?? turn.view.title, text: excerpt(text, 12000), incomplete };
+        turn.view = { ...turn.view, phase, tools, title: page.agent?.title ?? turn.view.title, text: excerpt(text, 12000), incomplete };
         paint(turn, s, v);
       }
       // A valid reconciliation releases submissions even if newer events need another frame.
@@ -363,7 +366,7 @@ export function createLiveReplies(deps: {
           if (!currentScope()) return;
           let finalized = false;
           try {
-            const card = cards.reply(view);
+            const card = cards.reply({ ...view, tools: t.view.tools });
             if (t.creationFailed) throw new Error("progress card failed");
             if (t.messageId) {
               const sent = await bounded(feishu.updateCard(t.messageId, card));

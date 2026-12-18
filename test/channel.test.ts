@@ -415,7 +415,7 @@ describe("cardAction 监听", () => {
     await feishu.stop();
   });
 
-  test("2.5 秒超时返回 loading，后台继续且 rejection 不泄漏", async () => {
+  test("2.5 秒超时返回 loading，完成后只更新原卡一次", async () => {
     vi.useFakeTimers();
     try {
       const { feishu, fake } = setup();
@@ -432,8 +432,32 @@ describe("cardAction 监听", () => {
       expect(settled).toHaveLength(1);
       expect(settled[0]).toEqual({ toast: { type: "loading", content: "正在处理…" } });
       // 后台继续完成：先 resolve 再让 race 清掉 timer，不抛。
-      resolveLater({ toast: { type: "success", content: "done" } });
+      const result = { toast: { type: "success", content: "done" }, card: { type: "raw", data: { schema: "2.0" } } };
+      resolveLater(result);
       await vi.advanceTimersByTimeAsync(0);
+      expect(fake.updated).toEqual([{ messageId: "om_card", card: result.card.data }]);
+      await feishu.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("超时后点返回立即得到 raw 卡，迟到的结果不再覆盖它", async () => {
+    vi.useFakeTimers();
+    try {
+      const { feishu, fake } = setup();
+      const home = { toast: { type: "success", content: "已更新" }, card: { type: "raw", data: { page: "help" } } };
+      let finish!: (value: typeof home) => void;
+      const slow = new Promise<typeof home>(resolve => { finish = resolve; });
+      await feishu.start(makeSession({ handleCardAction: vi.fn().mockReturnValueOnce(slow).mockResolvedValue(home) }));
+      const pending = fake.handlers["cardAction"]?.(cardEvt({ action: "navigate", destination: "overview" }));
+      await vi.advanceTimersByTimeAsync(2600);
+      await pending;
+      const response = await fake.handlers["cardAction"]?.(cardEvt({ revision: "new", action: "navigate", destination: "help" }));
+      expect(response).toEqual(home);
+      finish({ ...home, card: { type: "raw", data: { page: "overview" } } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.updated).toHaveLength(0);
       await feishu.stop();
     } finally {
       vi.useRealTimers();

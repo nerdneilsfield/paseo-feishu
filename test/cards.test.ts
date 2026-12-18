@@ -298,7 +298,7 @@ describe("审批卡", () => {
     expect(btns1).toHaveLength(2);
     for (const btn of btns1) {
       const serialized = JSON.stringify(callbackValue(btn));
-      expect(serialized.slice(0, 32)).toContain('"t":');
+      expect(serialized.slice(0, 128)).toContain('"t":');
       expect(serialized).toContain("permission_action");
     }
     expect(JSON.stringify(callbackValue(btns1[0]!))).not.toBe(
@@ -410,7 +410,7 @@ describe("提问卡（buttons / buttons_with_other / Card 2.0 form）", () => {
     const body = card["body"] as { elements: Array<Record<string, unknown>> };
     expect(body.elements.some((el) => el["tag"] === "form")).toBe(false);
     const btns = collectButtons(card);
-    expect(btns.map(callbackValue)).toEqual([
+    expect(btns.map(callbackValue)).toMatchObject([
       { t: "0000000000000010", action: "question_option" },
       { t: "0000000000000011", action: "question_option" },
       { t: "0000000000000019", action: "question_dismiss" },
@@ -453,7 +453,7 @@ describe("提问卡（buttons / buttons_with_other / Card 2.0 form）", () => {
     expect(formElements.some((el) => el["tag"] === "input" && el["name"] === "q0_txt")).toBe(true);
     const submitBtn = formElements.find((el) => el["tag"] === "button")!;
     expect(submitBtn["form_action_type"]).toBe("submit");
-    expect(callbackValue(submitBtn)).toEqual({ t: "0000000000000022", action: "question_submit" });
+    expect(callbackValue(submitBtn)).toMatchObject({ t: "0000000000000022", action: "question_submit" });
     // dismiss 按钮必须在 form 外（位于 column_set 中，不阻塞必填校验）
     expect(formElements.some((el) => JSON.stringify(el).includes("question_dismiss"))).toBe(false);
     expect(collectMarkdown(card)).toContain("请输入自定义回答");
@@ -523,13 +523,12 @@ describe("提问卡（buttons / buttons_with_other / Card 2.0 form）", () => {
 describe("local navigation cards", () => {
   test("help lists the local navigation buttons and commands explain forwarding", () => {
     const help = builders.help({ commands: false });
-    expect(collectButtons(help).map(callbackValue)).toEqual([
-      { action: "navigate", destination: "sessions" },
-      { action: "navigate", destination: "overview" },
-      { action: "navigate", destination: "status" },
-      { action: "navigate", destination: "history" },
-      { action: "navigate", destination: "commands" },
-    ]);
+    const values = collectButtons(help).map(callbackValue);
+    expect(values).toMatchObject(["sessions", "status", "history", "queue", "behavior", "overview", "commands", "jobs"]
+      .map(destination => ({ action: "navigate", destination })));
+    const next = callbackValue(collectButtons(builders.help({ commands: false }))[0]!);
+    expect(Object.keys(values[0] as object)[0]).toBe("revision");
+    expect(JSON.stringify(values[0]).slice(0, 128)).not.toBe(JSON.stringify(next).slice(0, 128));
     const commands = collectMarkdown(builders.help({ commands: true }));
     for (const command of ["/help", "/sessions", "/overview", "/status", "/history", "/history more"]) expect(commands).toContain(command);
     expect(commands).toContain("普通文字");
@@ -555,8 +554,8 @@ describe("local navigation cards", () => {
     expect(md.match(/10-19 \d{2}:\d{2}/g)).toHaveLength(10);
     expect(md).toContain("Paseo 查看完整内容");
     expect(collectButtons(card).map(callbackValue)).toEqual(expect.arrayContaining([
-      { action: "history_page", latest: false },
-      { action: "history_page", latest: true },
+      expect.objectContaining({ action: "history_page", latest: false }),
+      expect.objectContaining({ action: "history_page", latest: true }),
     ]));
   });
 });

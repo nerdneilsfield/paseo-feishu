@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { excerpt } from "./history.js";
 import { questionCardMode, resolveDismissLabel } from "./permissions.js";
 import type {
   AgentStatus,
   AgentSummary,
   CardBuilders,
+  Destination,
+  SendBehavior,
   FeishuCard,
   PendingShellCommand,
   QuestionItem,
@@ -13,7 +16,7 @@ import type {
 // 只做展示（排序、分页、按钮 value 装配）；一切语义校验由 session 层完成。
 // CardKit 真机渲染未验证，见最终报告。
 
-const SCHEMA = "2.0";
+const CARD = { schema: "2.0", config: { update_multi: true } };
 const PAGE_SIZE = 5;
 /** 总览里最多列几个空闲会话，其余交给选择卡。 */
 const OVERVIEW_IDLE_LIMIT = 8;
@@ -53,6 +56,7 @@ function button(
   value: Record<string, unknown>,
   type = "default",
 ): Record<string, unknown> {
+  // SDK 只取 value 前 128 个字符去重，revision 必须在长 ID 前面。
   // Card JSON 2.0 回传按钮值的位置是 behaviors，不是 1.0 的顶层 value。
   // 顶层 value 不会出现在 card.action.trigger 里，按钮点了等于没带动作。
   return {
@@ -60,7 +64,7 @@ function button(
     text: { tag: "plain_text", content },
     type,
     width: "fill",
-    behaviors: [{ type: "callback", value }],
+    behaviors: [{ type: "callback", value: { revision: randomUUID(), ...value } }],
   };
 }
 
@@ -77,7 +81,7 @@ function submitButton(
     type,
     width: "fill",
     form_action_type: "submit",
-    behaviors: [{ type: "callback", value }],
+    behaviors: [{ type: "callback", value: { revision: randomUUID(), ...value } }],
   };
 }
 
@@ -120,22 +124,39 @@ function actionRows(buttons: Array<Record<string, unknown>>): Array<Record<strin
   return rows;
 }
 
-type NavigationDestination = "sessions" | "status" | "overview" | "history" | "help" | "commands";
+function link(label: string, destination: Destination, primary = false) {
+  return button(label, { action: "navigate", destination }, primary ? "primary" : "default");
+}
 
-/** 本地导航行。不挂当前卡自己的入口：点了只会再发一张同样的卡。命令说明卡以「帮助」返回。 */
-function navigation(current: NavigationDestination): Array<Record<string, unknown>> {
-  const entries: Array<[string, NavigationDestination]> = [
-    ["选择会话", "sessions"],
-    ["总览", "overview"],
-    ["状态", "status"],
-    ["历史", "history"],
-    [current === "commands" ? "帮助" : "命令说明", current === "commands" ? "help" : "commands"],
+function behaviorMenu(current: SendBehavior) {
+  const choice = (label: string, value: SendBehavior) =>
+    button(label, { action: "set_behavior", value }, current === value ? "primary" : "default");
+  return [
+    md("会话忙时如何处理新消息？蓝色为当前方式。"),
+    ...actionRows([
+      choice("排队 · 结束后发送", "queue"),
+      choice("插入 · 继续本轮", "steer"),
+      choice("打断 · 停止本轮", "interrupt"),
+      link("返回帮助", "help"),
+    ]),
   ];
-  return actionRows(
-    entries
-      .filter(([, destination]) => destination !== current)
-      .map(([label, destination]) => button(label, { action: "navigate", destination })),
-  );
+}
+
+function navigation(current: Destination) {
+  return actionRows([
+    link("返回帮助", "help"),
+    current === "sessions" ? link("当前状态", "status") :
+      current === "status" || current === "overview" || current === "queue" || current === "jobs"
+        ? link("刷新", current) : link("选择会话", "sessions"),
+  ]);
+}
+
+function panel(title: string, content: string) {
+  return {
+    tag: "collapsible_panel", expanded: false,
+    header: { title: { tag: "plain_text", content: title } },
+    elements: [md(content)],
+  };
 }
 
 function oneLine(s: string): string {
@@ -229,7 +250,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       const busy = IN_PROGRESS.has(input.phase);
       const empty = busy ? "等待公开进展…" : "暂无公开助手内容";
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: {
           title: { tag: "plain_text", content: `Paseo · ${input.phase}` },
           template: PHASE_TEMPLATE[input.phase] ?? "grey",
@@ -239,7 +260,10 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
             // 身份行在前、正文在后：手机上一眼就知道这是哪个会话的哪一轮。
             md(`**${displayTitle(input.title, "当前会话")}**`),
             ...(input.reason ? [md(`原因：${input.reason}`)] : []),
-            md(input.text || empty),
+            ...(input.text.length > 1600
+              ? [md(busy ? "…" + input.text.slice(-280) : input.text.slice(0, 280) + "…"), panel("展开回复 · " + input.text.length + " 字", input.text)]
+              : [md(input.text || empty)]),
+            ...(input.tools?.length ? [panel("近期工具 · " + input.tools.length, input.tools.join("\n"))] : []),
             ...(input.incomplete ? [md("进展不完整，请回 Paseo 核对完整内容。")] : []),
             // 时间放到末尾：它不决定用户下一步做什么，不该占第一屏。
             md(`最近事件：${formatRelative(input.updatedAt, now())}`),
@@ -247,13 +271,22 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         },
       };
     },
-    help({ commands }) {
-      return {
-        schema: SCHEMA,
-        header: { title: { tag: "plain_text", content: commands ? "Paseo · 命令说明" : "Paseo · 帮助" }, template: "grey" },
-        body: { elements: [
-          // 一个块里写成列表：每个命令单独成块会在段落间拉出多余间距。
-          ...(commands ? [md([
+    help({ commands, queue, behavior, jobs }) {
+      let title = "帮助";
+      let elements;
+      if (jobs !== undefined) {
+        title = "Shell 任务";
+        elements = [md(jobs), ...navigation("jobs")];
+      } else if (behavior) {
+        title = "忙时处理";
+        elements = behaviorMenu(behavior);
+      } else if (queue !== undefined) {
+        title = "消息队列";
+        elements = [md(queue), ...navigation("queue")];
+      } else if (commands) {
+        title = "命令说明";
+        elements = [
+          md([
             "`/help` 打开帮助",
             "`/sessions` 选择会话",
             "`/overview` 查看 paseo 与宿主机状态",
@@ -263,10 +296,28 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
             "`/shell` 在宿主机上跑命令",
             "`/history` 最近历史",
             "`/history more` 更早历史",
-          ].join("\n"))] : []),
-          md("选择下方操作。绑定后，普通文字会发送到当前会话。"),
-          ...navigation(commands ? "commands" : "help"),
-        ] },
+          ].join("\n")),
+          md("绑定后，普通文字会发送到当前会话。"),
+          ...navigation("commands"),
+        ];
+      } else {
+        elements = [
+          md("**会话** · 绑定后，普通文字会发送到当前会话。"),
+          ...actionRows([
+            link("选择会话", "sessions", true), link("当前状态", "status"),
+            link("最近历史", "history"), link("消息队列", "queue"),
+          ]),
+          md("**管理**"),
+          ...actionRows([
+            link("忙时处理", "behavior"), link("运行总览", "overview"),
+            link("命令说明", "commands"), link("Shell 任务", "jobs"),
+          ]),
+        ];
+      }
+      return {
+        ...CARD,
+        header: { title: { tag: "plain_text", content: "Paseo · " + title }, template: "grey" },
+        body: { elements },
       };
     },
     history({ agent, messages, hasOlder }) {
@@ -285,7 +336,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       ]));
       elements.push(...navigation("history"));
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: { title: { tag: "plain_text", content: "Paseo · 会话历史（摘录）" }, template: "grey" },
         body: { elements },
       };
@@ -368,7 +419,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       // 有问题才用醒目色：待处理、daemon 读不到、provider 挂了都算。
       const degraded = daemon === null || !paseoConnected || (daemon?.providers ?? []).some((p) => !p.available);
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: {
           title: { tag: "plain_text", content: "Paseo · 状态" },
           template: waiting.length > 0 || degraded ? "orange" : "grey",
@@ -388,14 +439,17 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
           ? "已结束（没有退出码，可能被信号终止）"
           : `退出码 ${job.exitCode}`;
       const duration = formatDuration((job.endedAt ?? now()) - job.startedAt);
+      const code = (text: string) => "```\n" + text + "\n```";
       const body = output.trim() === "" ? "（没有输出）" : output;
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: { title: { tag: "plain_text", content: `Paseo · shell #${job.id}` }, template },
         body: { elements: [
           md(`**${state}** · ${duration} · \`${oneLine(job.cwd)}\``),
           md(`\`\`\`\n${job.command}\n\`\`\``),
-          md(`\`\`\`\n${body}\n\`\`\``),
+          ...(body.length > 800
+            ? [md("输出末尾\n" + code(body.slice(-400))), panel("展开输出摘录", code(body))]
+            : [md(code(body))]),
           ...(running ? [] : [md(`完整日志：\`${job.logPath}\``)]),
         ] },
       };
@@ -404,7 +458,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
     shellConfirm(input) {
       const { pending, connected } = input;
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: { title: { tag: "plain_text", content: "Paseo · 确认执行" }, template: "orange" },
         body: { elements: [
           md(`**${pending.risk}**\n命令不可恢复或影响面较大，确认后才会执行。`),
@@ -450,13 +504,13 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       const pager: Array<Record<string, unknown>> = [];
       if (safePage > 0) pager.push(button("上一页", { action: "page_agents", page: safePage - 1, pickerRevision }));
       if (safePage < totalPages - 1) pager.push(button("下一页", { action: "page_agents", page: safePage + 1, pickerRevision }));
-      pager.push(button("刷新", { action: "refresh_agents", pickerRevision }));
+      pager.push(button("刷新", { action: "refresh_agents", pickerRevision, page: safePage }));
       if (totalPages > 1) elements.push(md(`第 ${safePage + 1}/${totalPages} 页`));
       if (pager.length > 0) elements.push(...actionRows(pager));
       elements.push(...navigation("sessions"));
 
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: {
           title: { tag: "plain_text", content: "Paseo · 选择 workspace" },
           template: connected ? "grey" : "orange",
@@ -483,12 +537,12 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         ));
       }
       elements.push(...actionRows([
-        button("返回 workspace", { action: "back_workspaces", pickerRevision }),
+        button("返回 workspace", { action: "back_workspaces", pickerRevision, page: Math.max(0, Math.floor(workspaces.indexOf(workspace) / PAGE_SIZE)) }),
         button("刷新", { action: "refresh_agents", pickerRevision }),
       ]));
       elements.push(...navigation("sessions"));
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: {
           title: { tag: "plain_text", content: "Paseo · 选择会话" },
           template: connected ? "grey" : "orange",
@@ -500,7 +554,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
     current(input) {
       const { agent } = input;
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: {
           title: { tag: "plain_text", content: "Paseo · 当前会话" },
           template: "grey",
@@ -509,6 +563,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
           elements: [
             md(agentLine(agent, now())),
             md("后续消息将发送到此会话。"),
+            ...actionRows([link("选择会话", "sessions"), link("最近历史", "history")]),
             ...navigation("status"),
           ],
         },
@@ -561,7 +616,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       elements.push(md(`请求 ${shortId}`));
 
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: {
           title: { tag: "plain_text", content: headerTitle },
           template: "orange",
@@ -676,7 +731,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       elements.push(md(`请求 ${shortId}`));
 
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: {
           title: { tag: "plain_text", content: "Paseo · 提问" },
           template: "orange",
@@ -703,7 +758,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
                 ? input.detail ?? "卡片已过期"
                 : "已在 Paseo 处理";
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: {
           title: {
             tag: "plain_text",
@@ -719,7 +774,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
 
     notice(input) {
       return {
-        schema: SCHEMA,
+        ...CARD,
         header: {
           title: { tag: "plain_text", content: input.title },
           template: "blue",

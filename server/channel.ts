@@ -3,6 +3,7 @@ import type {
   CardActionEvent,
   NormalizedMessage,
 } from "@larksuite/channel";
+import { DESTINATIONS } from "./contracts.js";
 import { z } from "zod";
 import { idHint, logError, logInfo, withMessageLog } from "./log.js";
 import type {
@@ -31,9 +32,10 @@ const OWNER_OPEN_ID_HINT =
 
 const TOKEN_SCHEMA = z.string().regex(/^[0-9a-f]{16}$/);
 
-// value 里的 cardRevision 等多余字段会被 zod 默认 strip，只留下契约字段。
+// value 里的 revision 等多余字段会被 zod 默认 strip，只留下契约字段。
 const cardActionSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("navigate"), destination: z.enum(["sessions", "status", "overview", "history", "help", "commands"]) }),
+  z.object({ action: z.literal("navigate"), destination: z.enum(DESTINATIONS) }),
+  z.object({ action: z.literal("set_behavior"), value: z.enum(["queue", "steer", "interrupt"]) }),
   z.object({ action: z.literal("history_page"), latest: z.boolean() }),
   z.object({
     action: z.literal("select_workspace"),
@@ -41,7 +43,7 @@ const cardActionSchema = z.discriminatedUnion("action", [
     pickerRevision: z.number().int(),
   }),
   z.object({
-    action: z.literal("back_workspaces"),
+    action: z.literal("back_workspaces"), page: z.number().int().nonnegative().optional(),
     pickerRevision: z.number().int(),
   }),
   z.object({
@@ -49,7 +51,7 @@ const cardActionSchema = z.discriminatedUnion("action", [
     agentId: z.string().min(1),
     pickerRevision: z.number().int(),
   }),
-  z.object({ action: z.literal("refresh_agents"), pickerRevision: z.number().int() }),
+  z.object({ action: z.literal("refresh_agents"), page: z.number().int().nonnegative().optional(), pickerRevision: z.number().int() }),
   z.object({
     action: z.literal("page_agents"),
     page: z.number().int(),
@@ -165,13 +167,17 @@ export function createFeishuChannel(
       action: parsed.data,
       ...(evt.action.formValue !== undefined ? { formValue: evt.action.formValue } : {}),
     };
-    return withMessageLog(evt.messageId, () => raceWithLoading(session.handleCardAction(incoming), evt.messageId));
+    return withMessageLog(evt.messageId, () => raceWithLoading(session.handleCardAction(incoming), evt.messageId, evt.chatId));
   }
 
   // start() 先赋值再注册回调。
   let session: SessionController;
 
-  function raceWithLoading(pending: Promise<CardResponse>, messageId: string): Promise<CardResponse> {
+  // 超时后用户可能已经点了返回，迟到的结果不能再覆盖原消息。
+  const deferred = new Map<string, Promise<CardResponse>>();
+
+  function raceWithLoading(pending: Promise<CardResponse>, messageId: string, chatId: string): Promise<CardResponse> {
+    deferred.delete(messageId);
     // safe 永不 reject：session 抛错记为失败 toast；超时后后台继续，不取消。
     const safe = pending.then(
       (res) => res,
@@ -185,6 +191,13 @@ export function createFeishuChannel(
       timer = setTimeout(() => {
         logInfo("feishu.card.action.timeout", { messageId, timeoutMs: CARD_ACTION_TIMEOUT_MS });
         resolve(LOADING_RESPONSE);
+        deferred.set(messageId, safe);
+        void safe.then(async ({ card, toast }) => {
+          if (deferred.get(messageId) !== safe) return;
+          deferred.delete(messageId);
+          if (card) await port.updateCard(messageId, card.data);
+          else if (toast.type === "error" || toast.type === "warning") await port.sendText(chatId, toast.content);
+        }).catch((err: unknown) => logError("feishu.card.deferred.failed", err, { messageId }));
       }, CARD_ACTION_TIMEOUT_MS);
     });
     return Promise.race([safe, timeout]).then((res) => {
